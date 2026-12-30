@@ -622,6 +622,11 @@ EXEC_AND_LIB_FILES := \
   $(SRC)/Core/Tekken6RollbackSession.cpp \
   $(SRC)/Core/RollbackUpdater.cpp \
   $(SRC)/Core/Tekken6Mods.cpp \
+  $(SRC)/Core/Tekken6QuickMatch.cpp \
+  $(SRC)/Core/Tekken6Lobby.cpp \
+  $(SRC)/Core/Tekken6Watch.cpp \
+  $(SRC)/Core/AdhocServerPing.cpp \
+  $(SRC)/Core/RollbackLogs.cpp \
   $(SRC)/Core/RollbackReport.cpp \
   $(SRC)/Core/RollbackReplayProfiler.cpp \
   $(SRC)/Core/Capture/CaptureManager.cpp \

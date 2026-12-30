@@ -147,6 +147,9 @@ public:
 	std::function<bool()> headReady;
 	std::optional<CtrlRollbackRequest> deferredSample, referenceSample;
 	bool futureSampleArmed = false, checkingReferenceSample = false;
+	// The last recorded sample, when a replay reached its head just before it (__CtrlFinishBeforeLastSample).
+	std::optional<CtrlRollbackRequest> carriedRequest;
+	CtrlData carriedSample{};
 	u64 replayed = 0;
 	u64 lastReplayedSamplePosition = 0, lastReplayedSampleTicks = 0;
 	bool lastReplayedSampleValid = false;
@@ -236,6 +239,22 @@ bool __CtrlArmRollbackFutureSample(const CtrlRollbackHistoryPtr &history, std::s
 	if (!CtrlRollbackValid(history, error) || !history->journal.IsReplaying() || !history->replayHead.ticks || !history->headReady)
 		return CtrlRollbackError(error, "Controller future sample requires its verified replay head");
 	history->futureSampleArmed = true;
+	return true;
+}
+bool __CtrlFinishBeforeLastSample(const CtrlRollbackHistoryPtr &history) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	if (!CtrlRollbackValid(history, nullptr) || !history->journal.IsReplaying() || history->checkingReferenceSample ||
+		history->deferredSample || ctrlCycle != 0 || !waitingThreads.empty()) return false;
+	// Corrected input can bring the head up to a fraction of a millisecond before a sample that the live
+	// game took just before it. Waiting for it would run a whole frame past the recorded network effects.
+	const auto *next = history->journal.NextReplayRequest();
+	const auto &head = history->replayHead;
+	if (!next || !head.ticks || next->ticks <= CoreTiming::GetTicks(currentMIPS) || next->ticks > head.ticks ||
+		next->clockHz != CoreTiming::GetClockFrequencyHz() || next->cycle != ctrlCycle || next->analog != analogEnabled) return false;
+	CtrlRollbackRequest request{};
+	if (!history->journal.TakeLastReplay(&request, &history->carriedSample)) return false;
+	history->carriedRequest = request;
+	history->end = history->journal.Mark().index;
 	return true;
 }
 static bool CtrlRollbackCanFinish(const CtrlRollbackHistoryPtr &history, std::string *error) {
@@ -342,9 +361,12 @@ static bool __CtrlUpdateLatch(int cyclesLate)
 		// The recorded guest timestamp is part of the selected sample.
 		const CtrlRollbackRequest request{CoreTiming::GetTicks(currentMIPS) - cyclesLate, CoreTiming::GetClockFrequencyHz(), ctrlCycle, analogEnabled};
 		if (!CtrlRollbackValid(ctrlRollback, nullptr)) { Core_Stop(); return false; }
-		const auto status = ctrlRollback->journal.Call(request, &sample, [&]() noexcept { return sample; });
+		// The game gets the input that it had here before the correction, not a new one.
+		const bool carried = ctrlRollback->carriedRequest && *ctrlRollback->carriedRequest == request;
+		const auto status = ctrlRollback->journal.Call(request, &sample, [&]() noexcept { return carried ? ctrlRollback->carriedSample : sample; });
 		if (status == CtrlRollbackHistory::Journal::Status::Live) {
-			ctrlTappedButtons = 0;  // Delivered in this recorded sample.
+			if (!carried) ctrlTappedButtons = 0;  // Delivered in this recorded sample.
+			ctrlRollback->carriedRequest.reset();
 			ctrlRollback->end = ctrlRollback->journal.Mark().index;
 			ctrlRollback->lastRecordedSampleTicks = request.ticks;
 		} else if (status == CtrlRollbackHistory::Journal::Status::Replayed) {

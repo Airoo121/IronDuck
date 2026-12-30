@@ -2060,6 +2060,11 @@
     <ClCompile Include="Tekken6RollbackSession.cpp" />
     <ClCompile Include="RollbackUpdater.cpp" />
     <ClCompile Include="Tekken6Mods.cpp" />
+    <ClCompile Include="Tekken6QuickMatch.cpp" />
+    <ClCompile Include="Tekken6Lobby.cpp" />
+    <ClCompile Include="Tekken6Watch.cpp" />
+    <ClCompile Include="AdhocServerPing.cpp" />
+    <ClCompile Include="RollbackLogs.cpp" />
     <ClCompile Include="RollbackReport.cpp" />
     <ClCompile Include="Capture\CaptureManager.cpp" />
     <ClCompile Include="Capture\CaptureEncoderWin.cpp" />
@@ -2070,6 +2075,9 @@
     <ClInclude Include="RollbackUpdate.h" />
     <ClInclude Include="RollbackUpdater.h" />
     <ClInclude Include="Tekken6Mods.h" />
+    <ClInclude Include="Tekken6QuickMatch.h" />
+    <ClInclude Include="Tekken6Lobby.h" />
+    <ClInclude Include="Tekken6Watch.h" />
     <ClInclude Include="RollbackReport.h" />
     <ClInclude Include="Capture\Capture.h" />
     <ClInclude Include="Capture\CaptureEncoder.h" />

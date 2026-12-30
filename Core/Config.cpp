@@ -151,6 +151,17 @@ int DefaultDepthRaster() {
 #endif
 }
 
+bool IsUsableMAC(const std::string &mac) {
+	if (mac.size() != 17) return false;
+	for (size_t i = 0; i < mac.size(); ++i) {
+		if (i % 3 == 2 ? mac[i] != ':' : !isxdigit((unsigned char)mac[i])) return false;
+	}
+	uint8_t bytes[6];
+	if (!ParseMacAddress(mac, bytes)) return false;
+	if (bytes[0] & 1) return false;  // the PSP takes no such address for a player
+	return bytes[0] | bytes[1] | bytes[2] | bytes[3] | bytes[4] | bytes[5];
+}
+
 std::string CreateRandMAC() {
 	std::stringstream randStream;
 	srand(time(nullptr));
@@ -245,6 +256,7 @@ static const ConfigSetting generalSettings[] = {
 	ConfigSetting("ShowDebuggerOnLoad", SETTING(g_Config, bShowDebuggerOnLoad), false, CfgFlag::DEFAULT),
 	ConfigSetting("ShowImDebugger", SETTING(g_Config, bShowImDebugger), false, CfgFlag::DONT_SAVE),
 	ConfigSetting("CheckForNewVersion", SETTING(g_Config, bCheckForNewVersion), true, CfgFlag::DEFAULT),
+	ConfigSetting("DisableWinkSound", SETTING(g_Config, bDisableWinkSound), true, CfgFlag::DEFAULT),
 	ConfigSetting("UltraLowLatency", SETTING(g_Config, bUltraLowLatency), true, CfgFlag::DEFAULT),
 	ConfigSetting("UltraLowLatencySteadyPresent", SETTING(g_Config, bUltraLowLatencySteadyPresent), true, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackSoftPacing", SETTING(g_Config, bRollbackSoftPacing), true, CfgFlag::DEFAULT),
@@ -1109,7 +1121,7 @@ static const ConfigSetting networkSettings[] = {
 	ConfigSetting("DontDownloadInfraJson", SETTING(g_Config, bDontDownloadInfraJson), false, CfgFlag::DONT_SAVE),
 	ConfigSetting("proAdhocServerList", SETTING(g_Config, vCustomAdhocServerList), &emptyList, CfgFlag::DEFAULT),  // Customizable server list.
 	ConfigSetting("RelayAdhocServerList", SETTING(g_Config, vCustomAdhocServerListWithRelay), &emptyList, CfgFlag::DEFAULT),  // Customizable server list.
-	ConfigSetting("AdhocServerListUrl", SETTING(g_Config, sAdhocServerListUrl), "http://metadata.ppsspp.org/adhoc-servers.json", CfgFlag::DEFAULT),  // URL for the server list. Can be set to a local path too.
+	ConfigSetting("AdhocServerListUrl", SETTING(g_Config, sAdhocServerListUrl), Config::ADHOC_SERVER_LIST_URL, CfgFlag::DEFAULT),  // URL for the server list. Can be set to a local path too.
 	ConfigSetting("EnableNetworkChat", SETTING(g_Config, bEnableNetworkChat), false, CfgFlag::PER_GAME),
 	ConfigSetting("ShowRollbackStats", SETTING(g_Config, bShowRollbackStats), true, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackStatsPosition", SETTING(g_Config, iRollbackStatsPosition), (int)RollbackStatsPosition::TOP_CENTER, CfgFlag::DEFAULT),
@@ -1120,6 +1132,7 @@ static const ConfigSetting networkSettings[] = {
 	ConfigSetting("Tekken6ModLobbySelector", SETTING(g_Config, bTekken6ModLobbySelector), true, CfgFlag::DEFAULT),
 	ConfigSetting("Tekken6ModStages", SETTING(g_Config, bTekken6ModStages), true, CfgFlag::DEFAULT),
 	ConfigSetting("Tekken6ModRank", SETTING(g_Config, bTekken6ModRank), true, CfgFlag::DEFAULT),
+	ConfigSetting("Tekken6ModQuickMatch", SETTING(g_Config, bTekken6ModQuickMatch), true, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackProfile", SETTING(g_Config, iRollbackProfile), 0, CfgFlag::DEFAULT),
 	ConfigSetting("ChatButtonPosition", SETTING(g_Config, iChatButtonPosition), (int)ScreenEdgePosition::BOTTOM_LEFT, CfgFlag::PER_GAME),
 	ConfigSetting("ChatScreenPosition", SETTING(g_Config, iChatScreenPosition), (int)ScreenEdgePosition::BOTTOM_LEFT, CfgFlag::PER_GAME),
@@ -1733,9 +1746,14 @@ void Config::PostLoadCleanup() {
 		iGPUBackend = (int)DefaultGPUBackend();
 	}
 
-	// Set a default MAC, and correct if it's an old format.
-	if (sMACAddress.length() != 17)
+	// Only when there is none yet. A bad one is never changed here, as saves can depend on it: the
+	// networking settings tell the player.
+	if (sMACAddress.empty())
 		sMACAddress = CreateRandMAC();
+
+	// The ini keeps the old default. An address that the player has set stays.
+	if (sAdhocServerListUrl == ADHOC_SERVER_LIST_URL_STATIC)
+		sAdhocServerListUrl = ADHOC_SERVER_LIST_URL;
 
 	if (bAutoFrameSkip && bSkipBufferEffects) {
 		bSkipBufferEffects = false;

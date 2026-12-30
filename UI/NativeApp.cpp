@@ -100,6 +100,7 @@
 #include "Common/Thread/ThreadManager.h"
 #include "Common/Audio/AudioBackend.h"
 #include "Common/UI/PopupScreens.h"
+#include "Core/RollbackLogs.h"
 #include "Core/CmdLine.h"
 #include "Core/ControlMapper.h"
 #include "Core/Capture/Capture.h"
@@ -690,6 +691,7 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
 	// fail and it will be set to the default. Later, we load again when we get permission.
 	g_Config.Load(cmdLineOptions.configFilename.c_str(), cmdLineOptions.controlsConfigFilename.c_str());
 	System_Notify(SystemNotification::CONFIG_LOADED);
+	RollbackLogs::TidyInBackground();
 	Capture::Init();
 
 	// Apply parsed command line options to config.

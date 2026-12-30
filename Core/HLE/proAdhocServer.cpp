@@ -2143,6 +2143,8 @@ std::string RelayMacPort(const char *mac, uint16_t port) {
 		(uint8_t)mac[3], (uint8_t)mac[4], (uint8_t)mac[5], (unsigned)port);
 	return buf;
 }
+// For logs: the names below hold MAC addresses, so only "PDP" or "PTP_...".
+std::string RelayKind(const std::string &name) { return name.substr(0, name.find(' ')); }
 std::string RelayPdpName(const char *mac, uint16_t port) { return "PDP " + RelayMacPort(mac, port); }
 std::string RelayListenName(const char *mac, uint16_t port) { return "PTP_LISTEN " + RelayMacPort(mac, port); }
 std::string RelayConnectName(const char *src, uint16_t sport, const char *dst, uint16_t dport) {
@@ -2285,7 +2287,7 @@ private:
 	void Register(RelayConn *c, const std::string &name) {
 		auto it = byName_.find(name);
 		if (it != byName_.end() && it->second != c) {
-			INFO_LOG(Log::sceNet, "Relay: %s from %s replaces the one from %s", name.c_str(), c->ip.c_str(), it->second->ip.c_str());
+			INFO_LOG(Log::sceNet, "Relay: %s from %s replaces the one from %s", RelayKind(name).c_str(), c->ip.c_str(), it->second->ip.c_str());
 			Close(it->second);
 		}
 		c->name = name;
@@ -2299,7 +2301,7 @@ private:
 		to->out.append(data);
 		++adhocRelayForwarded;
 		if (to->out.size() >= RELAY_QUEUE_LIMIT) {
-			WARN_LOG(Log::sceNet, "Relay: %s from %s stopped reading, closing it", to->name.c_str(), to->ip.c_str());
+			WARN_LOG(Log::sceNet, "Relay: %s from %s stopped reading, closing it", RelayKind(to->name).c_str(), to->ip.c_str());
 			Close(to);
 		}
 	}

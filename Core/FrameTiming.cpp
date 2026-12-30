@@ -26,6 +26,7 @@
 #include "Common/System/Display.h"
 #include "Common/TimeUtil.h"
 
+#include "Core/RollbackLogs.h"
 #include "Core/RetroAchievements.h"
 #include "Core/CoreParameter.h"
 #include "Core/Core.h"
@@ -388,7 +389,7 @@ void FrameTiming::WriteLatencyFiles(const std::deque<LatencySummary> &history, c
 	}
 	j.pop();
 	j.end();
-	File::WriteStringToFile(true, j.str(), GetSysDirectory(DIRECTORY_SYSTEM) / "latency-stats.json");
+	File::WriteStringToFile(true, j.str(), RollbackLogs::Dir() / "latency-stats.json");
 
 	// Per host frame, the last TRACE_FRAMES frames: where the time went.
 	json::JsonWriter t;
@@ -420,7 +421,7 @@ void FrameTiming::WriteLatencyFiles(const std::deque<LatencySummary> &history, c
 	t.writeString("columns", columns);
 	writeFrames(t, trace);
 	t.end();
-	File::WriteStringToFile(true, t.str(), GetSysDirectory(DIRECTORY_SYSTEM) / "latency-trace.json");
+	File::WriteStringToFile(true, t.str(), RollbackLogs::Dir() / "latency-trace.json");
 
 	// The last fight, kept until the next one (only rewritten when it grows).
 	if (writeRollback) {
@@ -432,7 +433,7 @@ void FrameTiming::WriteLatencyFiles(const std::deque<LatencySummary> &history, c
 		r.writeString("columns", columns);
 		writeFrames(r, rollbackTrace);
 		r.end();
-		File::WriteStringToFile(true, r.str(), GetSysDirectory(DIRECTORY_SYSTEM) / "latency-trace-rollback.json");
+		File::WriteStringToFile(true, r.str(), RollbackLogs::Dir() / "latency-trace-rollback.json");
 	}
 }
 

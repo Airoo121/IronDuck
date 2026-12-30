@@ -29,6 +29,7 @@
 #include "Common/Net/URL.h"
 #include "Common/StringUtils.h"
 #include "Common/System/System.h"
+#include "Core/RollbackLogs.h"
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
 #include "Core/RollbackBuildInfo.h"
@@ -465,13 +466,21 @@ Result Create() {
 		result.logFiles++;
 	};
 
-	std::vector<File::FileInfo> listing;
-	File::GetFilesInDir(system, &listing, "json");
+	// Files that could not be moved yet are still in the old place.
 	std::vector<File::FileInfo> matches;
-	for (const File::FileInfo &info : listing) {
-		if (!info.isDirectory && startsWith(info.name, "tekken6-rollback-auto-") && info.name.find("first-stall") == std::string::npos)
+	for (const Path &dir : { RollbackLogs::Dir(), system }) {
+		std::vector<File::FileInfo> listing;
+		File::GetFilesInDir(dir, &listing, "json");
+		for (File::FileInfo &info : listing) {
+			if (info.isDirectory || RollbackLogs::KindOf(info.name) != RollbackLogs::Kind::MATCH || info.name.find("first-stall") != std::string::npos)
+				continue;
+			if (std::any_of(matches.begin(), matches.end(), [&](const File::FileInfo &other) { return other.name == info.name; }))
+				continue;
+			info.fullName = dir / info.name;
 			matches.push_back(info);
+		}
 	}
+	const auto newest = [&](const Path &dir, const char *name) { return File::Exists(dir / name) ? dir / name : system / name; };
 	std::sort(matches.begin(), matches.end(), [](const File::FileInfo &a, const File::FileInfo &b) { return a.mtime > b.mtime; });
 	if (matches.size() > MAX_MATCH_REPORTS)
 		matches.resize(MAX_MATCH_REPORTS);
@@ -480,10 +489,11 @@ Result Create() {
 		const time_t written = (time_t)info.mtime;
 		char when[32];
 		strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", localtime(&written));
-		add(system / info.name, "match-reports/" + info.name, 0, when);
+		add(info.fullName, "match-reports/" + info.name, 0, when);
 	}
-	add(system / "tekken6-relay-lobby.json", "tekken6-relay-lobby.json", 0);
-	add(system / "latency-stats.json", "latency-stats.json", 0);
+	add(newest(RollbackLogs::LobbyDir(), "tekken6-relay-lobby.json"), "tekken6-relay-lobby.json", 0);
+	add(newest(RollbackLogs::LobbyDir(), "tekken6-lobby.txt"), "tekken6-lobby.txt", 0);
+	add(newest(RollbackLogs::Dir(), "latency-stats.json"), "latency-stats.json", 0);
 	add(GetSysDirectory(DIRECTORY_DUMP) / "log.txt", "log.txt", LOG_TAIL_BYTES);
 
 	const time_t now = time(nullptr);
@@ -526,7 +536,7 @@ Result Create() {
 	const Path folder = system / "REPORTS";
 #endif
 	File::CreateFullPath(folder);
-	result.fileName = std::string("RollbackPSPTekken-report-") + stamp + ".zip";
+	result.fileName = std::string("IronDuck-report-") + stamp + ".zip";
 	result.zip = folder / result.fileName;
 	if (!File::WriteDataToFile(false, zip.data(), zip.size(), result.zip)) {
 		result.error = "Couldn't write " + result.zip.ToVisualString();
@@ -545,7 +555,7 @@ std::string IssueUrl(const std::string &reportName) {
 		"**Wi-Fi, mobile data or cable? And your opponent, if you know?**\n\n\n"
 		"**Did your opponent see it too? Their report helps a lot, both sides together show the cause.**\n\n\n"
 		"**Report file:** drag `%s` into this box (PC: it is in the folder that just opened; "
-		"Android: Download/RollbackPSPTekken).\n",
+		"Android: in Download).\n",
 		ROLLBACK_APP_VERSION, PlatformName(), System_GetProperty(SYSPROP_NAME).c_str(), reportName.c_str());
 	return std::string(NEW_ISSUE_URL) + "?title=" + UriEncode(title) + "&body=" + UriEncode(body);
 }

@@ -60,6 +60,7 @@
 #include "Core/EmuThread.h"
 #include "Core/HLE/HLE.h"
 #include "Core/MIPS/MIPSTables.h"
+#include "Core/Tekken6Watch.h"
 #include "Core/System.h"
 #include "Core/Util/PSARUnpack.h"
 #include "Core/Util/PkgUnpack.h"
@@ -497,7 +498,7 @@ static bool RunAutoTest(GraphicsContext *graphicsContext, CoreParameter &corePar
 			const double now = time_now_d();
 			// Re-execute retained waits without spending their wall time again.
 			// Rebase once on return so replay time cannot delay the next live step.
-			if (replaying || pacedReplay || coreState != CORE_RUNNING_CPU || emulatedStep < 0.0 || emulatedStep >= emulatedStepLimit) {
+			if (replaying || pacedReplay || Tekken6Watch::CatchingUp() || coreState != CORE_RUNNING_CPU || emulatedStep < 0.0 || emulatedStep >= emulatedStepLimit) {
 				realtimeDeadline = now;
 			} else {
 				// Discard a long host stall instead of racing to catch up. Sleep with

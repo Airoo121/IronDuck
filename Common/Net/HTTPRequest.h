@@ -20,6 +20,7 @@ enum class RequestFlags {
 	ProgressBarDelayed = 2,
 	Cached24H = 4,
 	KeepInMemory = 8,
+	Cached15Min = 16,
 };
 ENUM_CLASS_BITOPS(RequestFlags);
 

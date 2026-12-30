@@ -62,7 +62,7 @@
 #include "UI/PauseScreen.h"
 #include "UI/LoadStateConfirmScreen.h"
 #include "UI/GameSettingsScreen.h"
-#include "UI/ReportScreen.h"
+#include "UI/RollbackReportScreen.h"
 #include "UI/CwCheatScreen.h"
 #include "UI/MainScreen.h"
 #include "UI/GameScreen.h"
@@ -870,10 +870,9 @@ void GamePauseScreen::ShowContextMenu(UI::View *menuButton, bool portrait) {
 void GamePauseScreen::AddExtraOptions(UI::ViewGroup *parent) {
 	using namespace UI;
 	// Add some other options that are removed from the main screen in portrait mode.
-	if (Reporting::IsSupported() && g_paramSFO.GetValueString("DISC_ID").size()) {
-		auto rp = GetI18NCategory(I18NCat::REPORTING);
-		parent->Add(new Choice(rp->T("ReportButton", "Report Feedback")))->OnClick.Handle(this, &GamePauseScreen::OnReportFeedback);
-	}
+	// The app's own report, as on the main menu. PPSSPP's "Report Feedback" sends to the PPSSPP project, which
+	// does not know this app.
+	parent->Add(new Choice("Report a Problem", ImageID("I_WARNING")))->OnClick.Handle(this, &GamePauseScreen::OnReportFeedback);
 }
 
 void GamePauseScreen::OnGameSettings(UI::EventParams &e) {
@@ -977,7 +976,7 @@ void GamePauseScreen::OnExit(UI::EventParams &e) {
 }
 
 void GamePauseScreen::OnReportFeedback(UI::EventParams &e) {
-	screenManager()->push(new ReportScreen(gamePath_));
+	screenManager()->push(new RollbackReportScreen());
 }
 
 void GamePauseScreen::OnCreateConfig(UI::EventParams &e) {

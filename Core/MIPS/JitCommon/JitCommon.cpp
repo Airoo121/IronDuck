@@ -56,6 +56,12 @@
 #endif
 
 namespace MIPSComp {
+	bool sameMathEverywhere = false;
+	void SetSameMathEverywhere(bool on) {
+		if (sameMathEverywhere == on) return;
+		sameMathEverywhere = on;
+		if (currentMIPS) currentMIPS->ClearJitCacheDeferred();  // what is compiled has the other way
+	}
 	JitInterface *jit;
 
 	void JitAt(MIPSState *mips) {

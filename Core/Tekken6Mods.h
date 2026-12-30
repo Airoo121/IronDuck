@@ -29,7 +29,8 @@ enum Feature : uint32_t {
 	FEATURE_LOBBY_SELECTOR = 2,  // L/R lobby picker (independent of the automatic lobby)
 	FEATURE_STAGES = 4,          // all multiplayer stages selectable
 	FEATURE_RANK = 8,            // rank progress
-	FEATURE_ALL = 15,
+	FEATURE_QUICK_MATCH = 16,    // v1.0.8: QUICK MATCH in the Network menu (Core/Tekken6QuickMatch.h)
+	FEATURE_ALL = 31,
 };
 // Features that change the match itself: both players need the same ones for rollback.
 constexpr uint32_t MATCH_FEATURES = FEATURE_STAGES | FEATURE_RANK;
@@ -77,6 +78,10 @@ uint32_t ActiveFeatures();
 // start rollback with identical games.
 void SetBootExecutableDigest(const uint8_t *elf, size_t size);
 const std::array<uint8_t, 32> &BootExecutableDigest();
+
+// SHA-256 of the game's executable before the mods: the same for every player with the
+// same ISO, whatever the switches. Quick Match only pairs players with the same one.
+const std::array<uint8_t, 32> &GameIdentity();
 
 // Player-facing result of the last boot. The loader sets it; EmuScreen takes it
 // once the game is on screen (at load time the screen is still black).

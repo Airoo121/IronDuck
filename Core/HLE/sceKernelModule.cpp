@@ -1570,6 +1570,7 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 		if (g_Config.bTekken6ModLobbySelector) features |= Tekken6Mods::FEATURE_LOBBY_SELECTOR;
 		if (g_Config.bTekken6ModStages) features |= Tekken6Mods::FEATURE_STAGES;
 		if (g_Config.bTekken6ModRank) features |= Tekken6Mods::FEATURE_RANK;
+		if (g_Config.bTekken6ModQuickMatch) features |= Tekken6Mods::FEATURE_QUICK_MATCH;
 		std::vector<Tekken6Mods::CodeBlock> blocks;
 		if (Tekken6Mods::PatchBootExecutable(g_paramSFO.GetDiscID(), ptr, elfSize, &modded, &blocks, &reason, features, &active)) {
 			for (const auto &block : blocks) {
@@ -1585,9 +1586,10 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 			newptr = buffer;
 			ptr = newptr;
 			elfSize = modded.size();
-			NOTICE_LOG(Log::sceModule, "Tekken 6 mods applied (%d bytes): automatic lobby %s, lobby selector %s, all stages %s, rank progress %s%s", (int)elfSize,
+			NOTICE_LOG(Log::sceModule, "Tekken 6 mods applied (%d bytes): automatic lobby %s, lobby selector %s, all stages %s, rank progress %s, Quick Match %s%s", (int)elfSize,
 				features & Tekken6Mods::FEATURE_LOBBY ? "on" : "off", features & Tekken6Mods::FEATURE_LOBBY_SELECTOR ? "on" : "off",
 				features & Tekken6Mods::FEATURE_STAGES ? "on" : "off", features & Tekken6Mods::FEATURE_RANK ? "on" : "off",
+				features & Tekken6Mods::FEATURE_QUICK_MATCH ? "on" : "off",
 				reason.empty() ? "" : (" - " + reason).c_str());
 			Tekken6Mods::SetActiveFeatures(active | 0x80000000u);  // high bit: mods applied, even with every switch off
 			Tekken6Mods::SetBootNotice(true, reason);

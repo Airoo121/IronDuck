@@ -931,10 +931,10 @@ void GameSettingsScreen::CreateControlsSettings(UI::ViewGroup *controlsSettings)
 // Compound view just like the audio file choosers
 class MacAddressChooser : public UI::LinearLayout {
 public:
-	MacAddressChooser(RequesterToken token, Path gamePath, std::string *value, std::string_view title, ScreenManager *screenManager, UI::LayoutParams *layoutParams = nullptr);
+	MacAddressChooser(RequesterToken token, Path gamePath, std::string *value, std::string_view title, ScreenManager *screenManager, std::function<void()> onChanged, UI::LayoutParams *layoutParams = nullptr);
 };
 
-MacAddressChooser::MacAddressChooser(RequesterToken token, Path gamePath, std::string *value, std::string_view title, ScreenManager *screenManager, UI::LayoutParams *layoutParams) : UI::LinearLayout(ORIENT_HORIZONTAL, layoutParams) {
+MacAddressChooser::MacAddressChooser(RequesterToken token, Path gamePath, std::string *value, std::string_view title, ScreenManager *screenManager, std::function<void()> onChanged, UI::LayoutParams *layoutParams) : UI::LinearLayout(ORIENT_HORIZONTAL, layoutParams) {
 	using namespace UI;
 	SetSpacing(5.0f);
 	if (!layoutParams) {
@@ -946,10 +946,12 @@ MacAddressChooser::MacAddressChooser(RequesterToken token, Path gamePath, std::s
 	std::string initialValue = *value;
 	Add(new PopupTextInputChoice(token, value, title, g_Config.sMACAddress, 17, screenManager, new LinearLayoutParams(1.0f)))->OnChange.Add([=](UI::EventParams &e) {
 		// Validate the chosen address, and restore to initialValue if bad.
-		if (g_Config.sMACAddress.size() != 17) {
-			// TODO: Alert the user
+		if (!IsUsableMAC(*value)) {
 			*value = initialValue;
+			auto n = GetI18NCategory(I18NCat::NETWORKING);
+			g_OSD.Show(OSDType::MESSAGE_WARNING, n->T("RefusedMacAddress", "This MAC address can't be used. The old one was kept."), 6.0f, "refused mac");
 		}
+		onChanged();
 	});
 	Add(new Choice(n->T("Randomize"), new LinearLayoutParams(WRAP_CONTENT, ITEM_HEIGHT)))->OnClick.Add([=](UI::EventParams &) {
 		auto n = GetI18NCategory(I18NCat::NETWORKING);
@@ -962,9 +964,10 @@ MacAddressChooser::MacAddressChooser(RequesterToken token, Path gamePath, std::s
 		auto confirmScreen = new MessagePopupScreen(
 			title,
 			combined, di->T("Yes"), di->T("No"),
-			[](bool success) {
+			[onChanged](bool success) {
 				if (success) {
 					g_Config.sMACAddress = CreateRandMAC();
+					onChanged();
 				}
 			});
 		screenManager->push(confirmScreen);
@@ -993,7 +996,11 @@ void GameSettingsScreen::CreateNetworkingSettings(UI::ViewGroup *networkingSetti
 	});
 
 	networkingSettings->Add(new CheckBox(&g_Config.bEnableWlan, n->T("Enable networking", "Enable networking/wlan (beta)")));
-	networkingSettings->Add(new MacAddressChooser(GetRequesterToken(), gamePath_, &g_Config.sMACAddress, n->T("MAC address"), screenManager()));
+	networkingSettings->Add(new MacAddressChooser(GetRequesterToken(), gamePath_, &g_Config.sMACAddress, n->T("MAC address"), screenManager(), [this] { RecreateViews(); }));
+	if (!IsUsableMAC(g_Config.sMACAddress)) {
+		NoticeView *badMac = networkingSettings->Add(new NoticeView(NoticeLevel::WARN, n->T("BadMacAddress", "Multiplayer won't work with this MAC address. Randomize it to fix this. Some games' save files may depend on the old address."), ""));
+		badMac->SetWrapText(true);
+	}
 
 	networkingSettings->Add(new ItemHeader(n->T("Ad Hoc multiplayer")));
 
@@ -1054,8 +1061,8 @@ void GameSettingsScreen::CreateNetworkingSettings(UI::ViewGroup *networkingSetti
 	auto *tekkenMods = networkingSettings->Add(new ChoiceWithCallbackValueDisplay(n->T("Tekken 6 Enhanced Features"), [] {
 		const Tekken6FeatureSwitches s = Tekken6FeatureSwitches::FromConfig();
 		if (!s.enabled) return std::string("Off");
-		const int on = (int)s.lobby + (int)s.selector + (int)s.stages + (int)s.rank;
-		return on == 4 ? std::string("On") : StringFromFormat("On (%d of 4)", on);
+		const int on = (int)s.lobby + (int)s.selector + (int)s.stages + (int)s.rank + (int)s.quickMatch;
+		return on == 5 ? std::string("On") : StringFromFormat("On (%d of 5)", on);
 	}));
 	tekkenMods->SetEnabledFunc([] { return !Tekken6Running(); });
 	tekkenMods->OnClick.Add([this](UI::EventParams &e) {
@@ -1074,7 +1081,7 @@ void GameSettingsScreen::CreateNetworkingSettings(UI::ViewGroup *networkingSetti
 		if (e.v) popup->SetPopupOrigin(e.v);
 		screenManager()->push(popup);
 	});
-	networkingSettings->Add(new SettingHint(n->T("EnableTekken6ModsHint", "Tekken 6 (USA) only: automatic lobby, lobby selector, all multiplayer stages (maps), rank progress and lobby chat bridge. Press to switch each one on or off. Both players need the same All multiplayer stages and Rank progress for rollback. Turn it off for normal/vanilla Tekken 6 or delay-based play. Requires restarting the app."), tekkenMods));
+	networkingSettings->Add(new SettingHint(n->T("EnableTekken6ModsHint", "Tekken 6 (USA) only: automatic lobby, lobby selector, all multiplayer stages (maps), rank progress, Quick Match and lobby chat bridge. Press to switch each one on or off. Both players need the same All multiplayer stages and Rank progress for rollback. Turn it off for normal/vanilla Tekken 6 or delay-based play. Requires restarting the app."), tekkenMods));
 	static const char *rollbackProfiles[] = { "Standard", "Prioritize Response", "Prioritize Fluidity" };
 	PopupMultiChoice *rollbackProfile = networkingSettings->Add(new PopupMultiChoice(&g_Config.iRollbackProfile, n->T("Rollback Profile"), rollbackProfiles, 0, ARRAY_SIZE(rollbackProfiles), I18NCat::NETWORKING, screenManager()));
 	// Grayed out (and kept) while rollback is off.
@@ -1300,7 +1307,7 @@ void GameSettingsScreen::CreateSystemSettings(UI::ViewGroup *systemSettings) {
 
 	systemSettings->Add(new PopupMultiChoice(&g_Config.iNotificationPos, sy->T("Notification screen position"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()));
 
-	static const char *backgroundAnimations[] = { "No animation", "Floating symbols", "Recent games", "Waves", "Moving background", "Bouncing icon", "Colored floating symbols" };
+	static const char *backgroundAnimations[] = { "No animation", "Rewind arrows", "Recent games", "Waves", "Moving background", "Bouncing icon", "Colored floating symbols" };
 	systemSettings->Add(new PopupMultiChoice(&g_Config.iBackgroundAnimation, sy->T("UI background animation"), backgroundAnimations, 0, ARRAY_SIZE(backgroundAnimations), I18NCat::SYSTEM, screenManager()));
 
 	PopupMultiChoiceDynamic *theme = systemSettings->Add(new PopupMultiChoiceDynamic(&g_Config.sThemeName, sy->T("Theme"), GetThemeInfoNames(), I18NCat::THEMES, screenManager()));
@@ -1504,6 +1511,8 @@ void GameSettingsScreen::CreateSystemSettings(UI::ViewGroup *systemSettings) {
 	capture->OnClick.Add([this](UI::EventParams &) {
 		screenManager()->push(new CaptureSettingsScreen(gamePath_));
 	});
+
+	systemSettings->Add(new CheckBox(&g_Config.bDisableWinkSound, sy->T("Disable wink sound")));
 
 	CheckBox *checkForUpdate = systemSettings->Add(new CheckBox(&g_Config.bCheckForNewVersion, sy->T("Check for updates automatically")));
 	checkForUpdate->OnClick.Add([](UI::EventParams &e) {
@@ -1972,7 +1981,7 @@ void RestoreSettingsScreen::CreatePopupContents(UI::ViewGroup *parent) {
 
 Tekken6FeatureSwitches Tekken6FeatureSwitches::FromConfig() {
 	return { g_Config.bEnableTekken6Mods, g_Config.bTekken6ModLobby, g_Config.bTekken6ModLobbySelector,
-		g_Config.bTekken6ModStages, g_Config.bTekken6ModRank };
+		g_Config.bTekken6ModStages, g_Config.bTekken6ModRank, g_Config.bTekken6ModQuickMatch };
 }
 
 void Tekken6FeatureSwitches::ToConfig() const {
@@ -1981,6 +1990,7 @@ void Tekken6FeatureSwitches::ToConfig() const {
 	g_Config.bTekken6ModLobbySelector = selector;
 	g_Config.bTekken6ModStages = stages;
 	g_Config.bTekken6ModRank = rank;
+	g_Config.bTekken6ModQuickMatch = quickMatch;
 }
 
 // One "slider, - and +, number, Reset" block per value, like the single slider pop-up.
@@ -2059,6 +2069,7 @@ void Tekken6FeaturesScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		[s] { return s->enabled; });
 	add(&s->stages, n->T("Tekken6ModStagesLabel", "All multiplayer stages (every stage online)"), [s] { return s->enabled; });
 	add(&s->rank, n->T("Tekken6ModRankLabel", "Rank progress (shows your progress to the next rank)"), [s] { return s->enabled; });
+	add(&s->quickMatch, n->T("Tekken6ModQuickMatchLabel", "Quick Match (finds an opponent, in the Network menu)"), [s] { return s->enabled; });
 	scroll->Add(items);
 	parent->Add(scroll);
 

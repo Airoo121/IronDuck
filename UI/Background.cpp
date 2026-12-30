@@ -172,6 +172,50 @@ const ImageID FloatingSymbolsAnimation::SYMBOLS[4] = {
 	ImageID("I_TRIANGLE"),
 };
 
+// The arrows of the logo, three at a time, on their way back.
+class RewindArrowsAnimation : public Animation {
+public:
+	void Draw(UIContext &dc, double t, float alpha, Lin::Vec3 focus) override {
+		const Bounds &bounds = dc.GetBounds();
+		dc.Flush();
+		dc.Begin();
+		if (width_ != bounds.w || height_ != bounds.h) Regenerate(bounds.w, bounds.h);
+		for (const Group &group : groups_) {
+			const float size = 32.0f * group.scale, step = size * 0.92f, wide = step * 3.0f;
+			// Out on the left, and in again on the right.
+			const float x = (float)fmod(group.x + (1.0 - fmod(t * group.speed / (width_ + wide), 1.0)) * (width_ + wide), width_ + wide) - wide;
+			for (int i = 0; i < 3; ++i) {
+				// A soft light runs through the three, from the last to the first.
+				const float light = 0.75f + 0.25f * (float)sin(t * 1.6 + group.phase + i * 0.9);
+				ui_draw2d.DrawImage(ImageID("I_DUCK_ARROW"), bounds.x + x + step * i, bounds.y + group.y, group.scale, colorAlpha(0xFF1AC2FF, alpha * group.alpha * light * (1.0f - 0.28f * i)));
+			}
+		}
+		dc.Flush();
+	}
+
+private:
+	struct Group { float x, y, scale, speed, alpha, phase; };
+	std::vector<Group> groups_;
+	float width_ = 0.0f, height_ = 0.0f;
+
+	void Regenerate(float width, float height) {
+		width_ = width;
+		height_ = height;
+		GMRng rng;
+		rng.Init((int)(time_now_d() * 1000.0));
+		// One in every cell of a loose grid, so that they do not lie on each other.
+		const int columns = std::clamp((int)(width / 180.0f), 2, 12), rows = std::clamp((int)(height / 100.0f), 3, 14);
+		groups_.clear();
+		for (int row = 0; row < rows; ++row) {
+			for (int column = 0; column < columns; ++column) {
+				const float depth = rng.F();  // near ones are bigger, brighter and faster
+				groups_.push_back({ (column + 0.1f + 0.8f * rng.F()) * width / columns, (row + 0.1f + 0.55f * rng.F()) * height / rows,
+					0.40f + 0.52f * depth, 6.0f + 14.0f * depth, 0.10f + 0.16f * depth, rng.F() * 6.28f });
+			}
+		}
+	}
+};
+
 class RecentGamesAnimation : public Animation {
 public:
 	void Draw(UIContext &dc, double t, float alpha, Lin::Vec3 focus) override {
@@ -390,8 +434,8 @@ void DrawBackground(UIContext &dc, float alpha, Lin::Vec3 focus) {
 		g_CurBackgroundAnimation = (BackgroundAnimation)g_Config.iBackgroundAnimation;
 
 		switch (g_CurBackgroundAnimation) {
-		case BackgroundAnimation::FLOATING_SYMBOLS:
-			g_Animation.reset(new FloatingSymbolsAnimation(false));
+		case BackgroundAnimation::REWIND_ARROWS:
+			g_Animation.reset(new RewindArrowsAnimation());
 			break;
 		case BackgroundAnimation::RECENT_GAMES:
 			g_Animation.reset(new RecentGamesAnimation());

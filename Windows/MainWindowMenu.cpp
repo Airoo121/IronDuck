@@ -26,6 +26,8 @@
 #include "GPU/Common/PostShader.h"
 #include "GPU/Common/TextureScalerCommon.h"
 
+#include "Core/RollbackBuildInfo.h"
+#include "Core/RollbackUpdate.h"
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
 #include "Core/FileSystems/MetaFileSystem.h"
@@ -170,11 +172,6 @@ namespace MainWindow {
 		TranslateMenus(hwndMain, hMenu);
 		// Don't need to update here, happens later.
 
-		HMENU helpMenu = GetSubmenuById(hMenu, ID_HELP_MENU);
-		if (System_GetPropertyBool(SYSPROP_APP_GOLD)) {
-			RemoveMenu(helpMenu, ID_HELP_BUYGOLD, MF_BYCOMMAND);
-		}
-
 		HMENU hMenuOptions = GetSubmenuById(hMenu, ID_OPTIONS_MENU);
 		g_hMenuBackend = GetSubmenuById(hMenuOptions, ID_OPTIONS_BACKEND_MENU);
 	}
@@ -310,10 +307,7 @@ namespace MainWindow {
 
 		// Help menu: it's translated in CreateHelpMenu.
 		TranslateMenuItem(menu, ID_HELP_OPENWEBSITE);
-		TranslateMenuItem(menu, ID_HELP_OPENFORUM);
-		TranslateMenuItem(menu, ID_HELP_BUYGOLD);
 		TranslateMenuItem(menu, ID_HELP_GITHUB);
-		TranslateMenuItem(menu, ID_HELP_DISCORD);
 		TranslateMenuItem(menu, ID_HELP_ABOUT);
 	}
 
@@ -941,20 +935,8 @@ namespace MainWindow {
 			System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org/");
 			break;
 
-		case ID_HELP_BUYGOLD:
-			System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org/buygold");
-			break;
-
-		case ID_HELP_OPENFORUM:
-			System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://forums.ppsspp.org/");
-			break;
-
 		case ID_HELP_GITHUB:
-			System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://github.com/hrydgard/ppsspp/");
-			break;
-
-		case ID_HELP_DISCORD:
-			System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://discord.gg/5NJB6dD");
+			System_LaunchUrl(LaunchUrlType::BROWSER_URL, (std::string("https://github.com/") + RollbackUpdate::GITHUB_REPO).c_str());
 			break;
 
 		case ID_HELP_ABOUT:
@@ -1303,8 +1285,7 @@ namespace MainWindow {
 			{
 				W32Util::CenterWindow(hDlg);
 				HWND versionBox = GetDlgItem(hDlg, IDC_VERSION);
-				std::string windowText = System_GetPropertyBool(SYSPROP_APP_GOLD) ? "PPSSPP Gold " : "PPSSPP ";
-				windowText.append(PPSSPP_GIT_VERSION);
+				const std::string windowText = ROLLBACK_APP_NAME " " ROLLBACK_APP_VERSION;
 				SetWindowText(versionBox, ConvertUTF8ToWString(windowText).c_str());
 				DarkModeInitDialog(hDlg);
 				return TRUE;

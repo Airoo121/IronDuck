@@ -7,6 +7,7 @@
 
 #include "Common/UI/View.h"
 #include "Common/UI/PopupScreens.h"
+#include "Core/AdhocServerPing.h"
 #include "Core/Config.h"  // for AdhocServerListEntry!
 #include "Common/UI/Notice.h"
 #include "Core/HLE/sceNetAdhoc.h"
@@ -79,7 +80,7 @@ public:
 protected:
 	void OnCompleted(DialogResult result) override;
 	bool CanComplete(DialogResult result) override;
-	virtual UI::Size PopupWidth() const override { return 650; }
+	virtual UI::Size PopupWidth() const override { return 860; }  // the names beside ping, UDP and relay
 
 	void sendMessage(UIMessage message, const char *value) override;
 
@@ -101,6 +102,7 @@ private:
 	std::string editValue_;
 	NoticeView *progressView_ = nullptr;
 
+	AdhocServerPinger pinger_;
 	std::thread resolver_;
 	ResolverState resolverState_ = ResolverState::WAITING;
 	std::mutex resolverLock_;

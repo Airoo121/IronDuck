@@ -244,7 +244,13 @@ inline bool IsProtectedPackagePath(std::string_view relative) {
 
 inline bool IsAppExecutable(std::string_view relative) {
 	const std::string lower = Lower(relative);
-	return lower.find('/') == std::string::npos && EndsWith(lower, ".exe") && lower.compare(0, 17, "rollbackpsptekken") == 0;
+	return lower.find('/') == std::string::npos && EndsWith(lower, ".exe") && (lower.compare(0, 8, "ironduck") == 0 || lower.compare(0, 17, "rollbackpsptekken") == 0);
+}
+
+// Up to v1.0.7.1 the app was RollbackPSPTekken, and its updater takes only a program with that name. The
+// package for those versions has the old name, and the program changes it at its first start.
+inline bool HasOldName(std::string_view fileName) {
+	return IsAppExecutable(fileName) && Lower(fileName).compare(0, 17, "rollbackpsptekken") == 0 && Lower(fileName).find("-updater") == std::string::npos;
 }
 
 // Release notes are Markdown; show them as plain text.

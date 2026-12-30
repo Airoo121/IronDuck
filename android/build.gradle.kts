@@ -134,6 +134,12 @@ android {
 			versionCode = (project.property("ANDROID_VERSION_CODE") as String).toInt()
 			versionName = project.property("ANDROID_VERSION_NAME") as String
 		}
+		manifestPlaceholders["appLabel"] = "@string/app_name"
+		// -PANDROID_TEST_APP=<name>: a separate app for testing, next to the released one.
+		if (project.hasProperty("ANDROID_TEST_APP")) {
+			applicationIdSuffix = ".test108"
+			manifestPlaceholders["appLabel"] = project.property("ANDROID_TEST_APP") as String
+		}
 	}
 	buildTypes {
 		getByName("debug") {

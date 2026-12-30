@@ -50,6 +50,7 @@
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceUtility.h"
 #include "Core/HLE/sceNetAdhoc.h"
+#include "Core/Tekken6QuickMatch.h"
 #include "Core/HLE/sceNetAdhocMatching.h"
 #include "Core/HLE/sceNet.h"
 #include "Core/HLE/sceNetApctl.h"
@@ -643,7 +644,7 @@ void __NetInit() {
 
 	SceNetEtherAddr mac;
 	getLocalMac(&mac);
-	INFO_LOG(Log::sceNet, "LocalHost IP will be %s [%s]", ip2str(g_localhostIP.in.sin_addr).c_str(), mac2str(&mac).c_str());
+	INFO_LOG(Log::sceNet, "LocalHost IP will be %s", ip2str(g_localhostIP.in.sin_addr).c_str());
 
 	// For libretro we don't have a better place. On other platforms, we just init/shutdown it with the rest of the emu (NativeInit / NativeShutdown).
 #ifdef __LIBRETRO__
@@ -674,6 +675,8 @@ void __NetShutdown() {
 		g_infraDL->Cancel();
 		g_infraDL.reset();
 	}
+
+	Tekken6QuickMatch::Shutdown();
 
 	// Network Cleanup
 	Net_Term();
@@ -1094,18 +1097,7 @@ static u32 sceWlanGetEtherAddr(u32 addrAddr) {
 		return hleLogError(Log::sceNet, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "illegal address");
 	}
 
-	u8 *addr = Memory::GetPointerWriteUnchecked(addrAddr);
-	if (PPSSPP_ID > 1) {
-		Memory::Memset(addrAddr, PPSSPP_ID, 6);
-		// Making sure the 1st 2-bits on the 1st byte of OUI are zero to prevent issue with some games (ie. Gran Turismo)
-		addr[0] &= 0xfc;
-	} else {
-		// Read MAC Address from config
-		if (!ParseMacAddress(g_Config.sMACAddress, addr)) {
-			ERROR_LOG(Log::sceNet, "Error parsing mac address %s", g_Config.sMACAddress.c_str());
-			Memory::Memset(addrAddr, 0, 6);
-		}
-	}
+	getLocalMac((SceNetEtherAddr *)Memory::GetPointerWriteUnchecked(addrAddr));  // the same as everywhere
 	NotifyMemInfo(MemBlockFlags::WRITE, addrAddr, 6, "WlanEtherAddr");
 
 	return hleDelayResult(hleLogDebug(Log::sceNet, 0), "get ether mac", 200);
@@ -1139,7 +1131,6 @@ static void sceNetEtherNtostr(u32 macPtr, u32 bufferPtr) {
 		sprintf(buffer, "%02x:%02x:%02x:%02x:%02x:%02x",
 			mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
-		VERBOSE_LOG(Log::sceNet, "sceNetEtherNtostr - [%s]", buffer);
 	}
 
 	hleNoLogVoid();

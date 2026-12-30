@@ -11,6 +11,7 @@
 #include "Common/Data/Text/I18n.h"
 #include "Common/Data/Text/Parsers.h"
 
+#include "Core/RollbackLogs.h"
 #include "Core/Util/MemStick.h"
 #include "Core/Config.h"
 #include "Core/System.h"
@@ -64,6 +65,7 @@ bool SwitchMemstickFolderTo(Path newMemstickFolder) {
 	g_Config.memStickDirectory = newMemstickFolder;
 	g_Config.SetSearchPath(GetSysDirectory(DIRECTORY_SYSTEM));
 	g_Config.UpdateIniLocation();
+	RollbackLogs::TidyInBackground();
 	return true;
 }
 

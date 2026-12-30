@@ -1,45 +1,54 @@
-# RollbackPSPTekken v1.0.7.1 – Source Code
+# IronDuck (Tekken 6 rollback)
 
-This branch contains the complete source code of **RollbackPSPTekken v1.0.7.1**
-([release](https://github.com/Airoo121/PPSSPPTekken-6Rollback/releases/tag/v1.0.7.1)),
-a fork of the PPSSPP emulator with rollback netcode for Tekken 6 on Android and Windows.
+Experimental online rollback for **Tekken 6 on Android and Windows**, with
+relay support and **1 frame of local input delay**.
 
-## Features in this version
+[Download Test 38 and read the update notes](https://github.com/Airoo121/PPSSPP-Tekken-6-Rollback/releases/tag/rollback-test-38)
 
-- **New in v1.0.7.1:** no more choppy sound in online matches, and no 6 second "syncing" freeze
-  after a round.
-- **GGPO-Based Rollback Netcode** for Tekken 6 (USA, ULUS10466), PC and Android, with lower input
-  lag and lighter rollback than v1.0.6.2.
-- **Automatic Input Delay** by ping, with Response, Standard and Fluidity rollback profiles.
-- **UDP options**: ad hoc server by UDP, and an optional direct UDP connection between players.
-- **Smooth intro movies** and cleaner sound when the connection stops.
-- **New maps**: Mishima Estate in Practice, Practice (Wall On / Wall Off) in multiplayer.
-- **PPSSPP 2.0 style main screen**, and network statistics with opacity, size and transparency.
-- **Report a Problem**: a readable match summary, with private data removed.
-- **Tekken 6 Enhanced Features**, **Lobby and Global Chat**, **Rollback over LAN/VPN**,
-  **Video Recording** and **Instant Replay**.
+## Features
 
-## Source, building and license
+- Opt-in rollback with peer activation negotiation for the verified Tekken 6 USA profile (ULUS10466).
+- Input prediction, machine snapshots, correction replay and independent replay verification.
+- Relay multiplayer support and rollback connection status.
+- Separate Android test app alongside the official emulator.
+- Android ARM64, ARMv7 and x86-64 APK; Windows x64 download.
 
-- This branch builds on [`source-v1.0.7`](https://github.com/Airoo121/PPSSPPTekken-6Rollback/tree/source-v1.0.7):
-  its first commit is the unmodified upstream PPSSPP source
-  ([`3c6c7f5`](https://github.com/hrydgard/ppsspp/commit/3c6c7f548b1582956478779952e424e2e3ed8ddd)),
-  then v1.0.6.1, v1.0.6.2 and v1.0.7, then one commit with this release, so `git diff HEAD~1 HEAD` shows every change
-  from v1.0.7 to v1.0.7.1.
-- **[ROLLBACK-SOURCE.md](ROLLBACK-SOURCE.md)** lists the modifications, licenses and the exact
-  Windows and Android build steps.
-- **Submodules:** GitHub's "Download ZIP" and the release's "Source code" downloads leave out the
-  submodules (FFmpeg, glslang, SPIRV-Cross and others). Clone with
-  `git clone --recursive -b source-v1.0.7.1 https://github.com/Airoo121/PPSSPPTekken-6Rollback.git`,
-  or run `git submodule update --init --recursive` in an existing clone. The release also has
-  `RollbackPSPTekken.v1.0.7.1.Source.zip`, a self-contained copy of this tree.
-- License: GPL-2.0-or-later (PPSSPP and all modifications, see [LICENSE.TXT](LICENSE.TXT)).
-  The included aemu_postoffice is GPL-3.0, so the builds as a whole are GPL-3.0-or-later.
+## Test 38 update
 
-## Credits
+Rebases the host input-wait pacing baseline after a successful verified
+correction/reference replay. This prevents replay processing time from being
+charged as fresh native timer catch-up debt at the same input sequence.
+1F delay, real network-wait catch-up and full validation are retained.
 
-Based on [PPSSPP](https://github.com/hrydgard/ppsspp) by Henrik Rydgård and the PPSSPP
-contributors. Uses [GGPO](https://github.com/pond3r/ggpo) (MIT) and
-[aemu_postoffice](https://github.com/Kethen/aemu_postoffice) by Kethen (GPL-3.0).
+**Known issues:** Android-to-Android severe intermittent FPS drops and earlier
+freezes remain under investigation. This candidate does not remove the cost
+of replaying already-recorded waits. Its live FPS benefit is not verified yet.
 
-Not an official PPSSPP release. Tekken 6 belongs to Bandai Namco; no game files are included.
+## Checks
+
+95 Release unit tests, 95 Debug unit tests and 446 PSP tests passed.
+Android-to-Android live comparison, later rounds, rematches and disconnect
+recovery are pending for this candidate.
+
+## Setup and development
+
+Use matching test builds and the exact same legally obtained ISO on both peers.
+Enable Experimental Rollback on both, use matching relay settings and start
+fresh without a savestate. No games, saves or private device logs are included.
+
+See [build instructions, results and limitations](docs/rollback-test38-build.md).
+Custom iOS work is paused in the [separate iOS repository](https://github.com/Airoo121/PPSSPP-Tekken-6-Rollback-IOS).
+
+## Credits and license
+
+Based on [PPSSPP](https://github.com/hrydgard/ppsspp), created by Henrik Rydgård
+and contributors (GPL 2.0 or later, see [LICENSE.TXT](LICENSE.TXT)). It also uses
+[aemu_postoffice](https://github.com/kethen/aemu_postoffice), libkirk and xBRZ, which are under
+GPL 3.0, so the app as a whole is distributed under **GPL 3.0 or later**, see
+[LICENSE-GPL-3.0.txt](LICENSE-GPL-3.0.txt). There is no warranty.
+
+Rollback networking: [GGPO](https://github.com/pond3r/ggpo) (MIT). All other parts and their
+licenses are in [assets/licenses](assets/licenses). The source of the changes to the game is in
+[Tools/tekken6_mods](Tools/tekken6_mods). No game files are included.
+
+Not affiliated with the PPSSPP team, Sony Interactive Entertainment or Bandai Namco Entertainment.

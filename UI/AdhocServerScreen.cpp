@@ -13,6 +13,9 @@
 #include "Common/DbgNew.h"
 
 #include "AdhocServerScreen.h"
+#include "Core/HLE/proAdhoc.h"
+#include "Core/System.h"
+#include "Core/Tekken6RollbackSession.h"
 #include "Core/Util/GameDB.h"
 
 #include "Common/Net/Resolve.h"
@@ -216,6 +219,51 @@ private:
 	bool hasRelay_ = false;
 };
 
+static std::string_view StatusText(AdhocServerStatus status) {
+	auto n = GetI18NCategory(I18NCat::NETWORKING);
+	switch (status) {
+	case AdhocServerStatus::Up: return n->T("Online");
+	case AdhocServerStatus::Partial: return n->T("Partly online");
+	case AdhocServerStatus::Down: return n->T("Offline");
+	default: return "";
+	}
+}
+static uint32_t StatusColor(AdhocServerStatus status) {
+	return status == AdhocServerStatus::Up ? 0xFF60D060 : status == AdhocServerStatus::Partial ? 0xFF40C8E8 : 0xFF6060F0;
+}
+static std::string Percent(float value) {
+	char text[16];
+	snprintf(text, sizeof(text), "%g%%", value);
+	return text;
+}
+// "Online, players: 12, uptime 99.8%". Nothing when the list has no status: then it looks as before.
+static void AddStatusLine(UI::ViewGroup *parent, const AdhocServerListEntry &entry, bool details) {
+	using namespace UI;
+	if (entry.status == AdhocServerStatus::Unknown) return;
+	auto n = GetI18NCategory(I18NCat::NETWORKING);
+	std::string text(StatusText(entry.status));
+	if (entry.players >= 0) text += ", " + ApplySafeSubstitutions(n->T("players: %1"), entry.players);
+	if (details && entry.uptime24h >= 0.0f && entry.uptime7d >= 0.0f)
+		text += ", " + ApplySafeSubstitutions(n->T("uptime: %1 (24 hours), %2 (7 days)"), Percent(entry.uptime24h), Percent(entry.uptime7d));
+	else if (entry.uptime7d >= 0.0f) text += ", " + ApplySafeSubstitutions(n->T("uptime: %1"), Percent(entry.uptime7d));
+	TextView *line = parent->Add(new TextView(text, details ? new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(12, 0)) : new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT)));
+	line->SetTextSize(TextSize::Small);
+	line->SetTextColor(StatusColor(entry.status));
+}
+
+// The player's own ping, as soon as it is measured, and UDP when the server answers there.
+class ServerPingView : public UI::TextView {
+public:
+	ServerPingView(std::string host, UI::LayoutParams *layoutParams) : UI::TextView("", layoutParams), host_(std::move(host)) {}
+	void Update() override {
+		const auto result = AdhocServerPinger::Get(host_);
+		SetText(AdhocServerPinger::Text(result) + (result.udp ? "  UDP" : ""));
+		UI::TextView::Update();
+	}
+private:
+	std::string host_;
+};
+
 AdhocServerCompactInfo::AdhocServerCompactInfo(const AdhocServerListEntry &entry, UI::LayoutParams *layoutParams)
 	: UI::LinearLayout(ORIENT_HORIZONTAL, new UI::LinearLayoutParams(UI::FILL_PARENT, UI::WRAP_CONTENT, UI::Margins(5.0f, 0.0f))), entry_(entry) {
 	using namespace UI;
@@ -386,6 +434,7 @@ void AdhocServerInfoScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	TextView *desc = content->Add(new TextView(entry_.description, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, contentMargins)));
 	desc->SetTextSize(TextSize::Small);
 	desc->SetWordWrap();
+	AddStatusLine(content, entry_, true);
 
 	LinearLayout *buttonStrip = content->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, contentMargins)));
 	buttonStrip->SetSpacing(8);
@@ -509,9 +558,10 @@ AdhocServerRow::AdhocServerRow(std::string *editValue, const AdhocServerListEntr
 	Add(new ImageView([editValue, host = entry.host]() { return host == *editValue ? ImageID("I_RADIO_SELECTED") : ImageID("I_RADIO_EMPTY"); },
 		new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity::G_VCENTER, Margins(5, 0, 0, 0))));
 
-	LinearLayout *lines = Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(Margins(5, 5))));
+	LinearLayout *lines = Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, 1.0f, Margins(5, 5))));  // what the right side leaves
 	lines->SetSpacing(0.0f);
-	ClickableTextView *name = lines->Add(new ClickableTextView(entry.name));
+	ClickableTextView *name = lines->Add(new ClickableTextView(entry.name, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+	name->SetAlign(FLAG_ELLIPSIZE_TEXT);
 	name->SetFocusable(true);
 	name->OnClick.Add([this](UI::EventParams &e) {
 		EventParams e2;
@@ -529,10 +579,10 @@ AdhocServerRow::AdhocServerRow(std::string *editValue, const AdhocServerListEntr
 		secondLine += ": " + entry.location;
 	}
 
-	lines->Add(new TextView(secondLine))->SetTextSize(TextSize::Small)->SetWordWrap();
+	lines->Add(new TextView(secondLine, FLAG_ELLIPSIZE_TEXT, true, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+	AddStatusLine(lines, entry, false);
 
-	Add(new Spacer(0.0f, new LinearLayoutParams(1.0f, Margins(0.0f, 5.0f))));
-
+	Add(new ServerPingView(entry.host, new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity::G_VCENTER, Margins(10.0))));
 	if (entry.mode == AdhocDataMode::AemuPostoffice) {
 		TextView *relay = Add(new TextView(n->T("Relay"), new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity::G_VCENTER, Margins(10.0))));
 	}
@@ -556,10 +606,12 @@ AdhocServerScreen::AdhocServerScreen(std::string *value, std::string_view title)
 		thiz->ResolverThread();
 	}, this);
 	editValue_ = *value;
-	AdhocLoadServerList(AdhocLoadListMode::AllSourcesAsync);
+	// Nothing goes to the internet for this list during a match.
+	if (!Tekken6Rollback::InRollbackFight()) AdhocLoadServerList(AdhocLoadListMode::AllSourcesAsync);
 }
 
 AdhocServerScreen::~AdhocServerScreen() {
+	pinger_.Stop();
 	{
 		std::unique_lock<std::mutex> guard(resolverLock_);
 		resolverState_ = ResolverState::QUIT;
@@ -590,6 +642,7 @@ void AdhocServerScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		screenManager()->push(addScreen);
 	});
 
+	parent->Add(new TextView(n->T("ServerPingHint", "This is only your ping to the server. The other player's ping is added to it."), new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(10, 4, 10, 0))))->SetTextSize(TextSize::Small)->SetWordWrap();
 	parent->Add(new Spacer(5.0f));
 
 	// editValue_ has the currently selected server. On closing the dialog, we copy that to settings.
@@ -736,6 +789,18 @@ void AdhocServerScreen::CreatePopupContents(UI::ViewGroup *parent) {
 
 	scrollView->Add(innerView);
 	parent->Add(scrollView);
+
+	// Only here, with the list open, and not while a game is there. The player's own servers first.
+	std::vector<AdhocServerPinger::Server> toPing;
+	for (const auto *list : { &customEntries, &entries }) {
+		for (const auto &entry : *list) {
+			if (entry.hidden && entry.host != g_Config.sProAdhocServer) continue;
+			const bool relay = entry.mode == AdhocDataMode::AemuPostoffice;
+			toPing.push_back({ entry.host, relay ? __NetAdhocRelayPort() : (uint16_t)SERVER_PORT, relay });
+		}
+	}
+	const auto playing = [] { return PSP_GetBootState() != BootState::Off; };
+	if (!playing()) pinger_.Start(std::move(toPing), playing);
 
 	progressView_ = parent->Add(new NoticeView(NoticeLevel::INFO, n->T("Validating address..."), "", new LinearLayoutParams(Margins(0, 5, 0, 0))));
 	progressView_->SetVisibility(UI::V_GONE);

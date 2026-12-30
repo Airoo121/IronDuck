@@ -93,7 +93,7 @@ final class RollbackUpdateInstaller {
 				pendingPath = path;
 				Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + activity.getPackageName()));
 				activity.startActivity(settings);
-				Toast.makeText(activity, "Allow installing updates for RollbackPSPTekken, then go back. The update continues by itself.", Toast.LENGTH_LONG).show();
+				Toast.makeText(activity, "Allow installing updates for IronDuck, then go back. The update continues by itself.", Toast.LENGTH_LONG).show();
 				return true;
 			}
 			pendingPath = null;

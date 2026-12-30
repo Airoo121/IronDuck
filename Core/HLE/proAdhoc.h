@@ -798,7 +798,6 @@ public:
 	// Owned replay only: pin the current control socket until this lease ends.
 	// A waiting worker may send PING, without receiving or changing peer state.
 	bool RetainServerHeartbeat();
-	static bool RetainedServerHeartbeatHealthy();
 private:
 	std::unique_lock<std::recursive_mutex> lock_;
 	bool waited_ = false;
@@ -807,6 +806,7 @@ private:
 struct AdhocControlWorkerWaitStats {
 	u64 requests = 0, maximumUs = 0, currentUs = 0;
 	u64 replayPings = 0, replayPingFailures = 0;
+	int lastPingError = 0;
 };
 std::unique_lock<std::recursive_mutex> LockAdhocControlWorker(const std::atomic<bool> &running);
 AdhocControlWorkerWaitStats GetAdhocControlWorkerWaitStats();
@@ -901,7 +901,7 @@ bool isPTPPortInUse(uint16_t port, bool forListen, SceNetEtherAddr* dstmac = nul
 std::string ip2str(in_addr in, bool maskPublicIP = true);
 
 // Convert MAC address to string
-std::string mac2str(const SceNetEtherAddr *mac);
+std::string mac2str(const SceNetEtherAddr *mac);  // only for logs: a short code, never the address itself
 
 /*
  * Matching Members

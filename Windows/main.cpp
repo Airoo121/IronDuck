@@ -1115,6 +1115,8 @@ int WINAPI WinMain(HINSTANCE _hInstance, HINSTANCE hPrevInstance, LPSTR szCmdLin
 		}
 	}
 
+	if (RollbackUpdater::StartUnderNewName(wideArgs)) return 0;
+
 	// We convert command line arguments to UTF-8.
 	std::vector<std::string> argsUTF8;
 	for (const auto &string : wideArgs) {

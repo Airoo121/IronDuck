@@ -698,7 +698,15 @@ add_library(Core STATIC
 	RollbackUpdater.cpp
 	Tekken6Mods.h
 	Tekken6Mods.cpp
+	Tekken6QuickMatch.h
+	Tekken6Lobby.h
+	Tekken6Watch.h
+	Tekken6QuickMatch.cpp
+	Tekken6Lobby.cpp
+	Tekken6Watch.cpp
 	RollbackReport.h
+	AdhocServerPing.cpp
+	RollbackLogs.cpp
 	RollbackReport.cpp
 	RollbackReplayProfiler.h
 	RollbackReplayProfiler.cpp

@@ -31,8 +31,9 @@
 
 Discord g_Discord;
 
-static const char *ppsspp_app_id = "423397985041383434";
-static const char *ppsspp_app_id_gold = "1471464214710190152";
+// The Discord application that the status belongs to. PPSSPP's own would show this app as the official
+// PPSSPP. Empty: no Discord status, and no setting for it. Make one at https://discord.com/developers
+static constexpr const char *APP_ID = "";
 
 #ifdef ENABLE_DISCORD
 // No context argument? What?
@@ -49,14 +50,14 @@ Discord::~Discord() {
 
 bool Discord::IsAvailable() {
 #ifdef ENABLE_DISCORD
-	return true;
+	return APP_ID[0] != '\0';
 #else
 	return false;
 #endif
 }
 
 bool Discord::IsEnabled() const {
-	return g_Config.bDiscordRichPresence;
+	return IsAvailable() && g_Config.bDiscordRichPresence;
 }
 
 void Discord::Init() {
@@ -67,12 +68,7 @@ void Discord::Init() {
 	DiscordEventHandlers eventHandlers{};
 	eventHandlers.errored = &handleDiscordError;
 
-	const char *appId = ppsspp_app_id;
-	if (System_GetPropertyBool(SYSPROP_APP_GOLD)) {
-		appId = ppsspp_app_id_gold;
-	}
-
-	Discord_Initialize(appId, &eventHandlers, 0, nullptr);
+	Discord_Initialize(APP_ID, &eventHandlers, 0, nullptr);
 	INFO_LOG(Log::System, "Discord connection initialized");
 #endif
 
@@ -123,7 +119,7 @@ void Discord::SetPresenceGame(std::string_view gameTitle) {
 	discordPresence.state = title.c_str();
 	discordPresence.details = sc->T_cstr("Playing");
 	discordPresence.startTimestamp = time(0);
-	discordPresence.largeImageText = "PPSSPP is the best PlayStation Portable emulator around!";
+	discordPresence.largeImageText = "IronDuck, rollback netcode for Tekken 6";
 	discordPresence.largeImageKey = System_GetPropertyBool(SYSPROP_APP_GOLD) ? "icon_gold_png" : "icon_regular_png";
 	Discord_UpdatePresence(&discordPresence);
 #endif
@@ -144,7 +140,7 @@ void Discord::SetPresenceMenu() {
 	discordPresence.state = sc->T_cstr("In menu");
 	discordPresence.details = "";
 	discordPresence.startTimestamp = time(0);
-	discordPresence.largeImageText = "PPSSPP is the best PlayStation Portable emulator around!";
+	discordPresence.largeImageText = "IronDuck, rollback netcode for Tekken 6";
 	discordPresence.largeImageKey = System_GetPropertyBool(SYSPROP_APP_GOLD) ? "icon_gold_png" : "icon_regular_png";
 	Discord_UpdatePresence(&discordPresence);
 #endif

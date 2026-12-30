@@ -235,6 +235,7 @@ public:
 	bool bFastMemory;
 	int iCpuCore;
 	bool bCheckForNewVersion;
+	bool bDisableWinkSound;  // the sound of the duck in the intro
 	// Ultra Low-Latency Mode (v1.0.5): present each frame as soon as it is
 	// rendered and do the frame-limiter wait before the next input sample.
 	bool bUltraLowLatency = true;
@@ -665,6 +666,10 @@ public:
 	bool bAllowSavestateWhileConnected;  // Developer option, ini-only. No normal users need this, it's always wrong to save/load state when online.
 	bool bAllowSpeedControlWhileConnected;  // Useful in some games but not recommended.
 
+	// The list of PPSSPP's report server, with what it knows about the servers (only over https), and the
+	// one without, which was the default before.
+	static constexpr const char *ADHOC_SERVER_LIST_URL = "https://report.ppsspp.org/api/v1/adhoc-servers";
+	static constexpr const char *ADHOC_SERVER_LIST_URL_STATIC = "http://metadata.ppsspp.org/adhoc-servers.json";
 	std::string sAdhocServerListUrl;
 	std::vector<std::string> vCustomAdhocServerList;
 	std::vector<std::string> vCustomAdhocServerListWithRelay;
@@ -692,6 +697,7 @@ public:
 	bool bTekken6ModLobbySelector = true;
 	bool bTekken6ModStages = true;
 	bool bTekken6ModRank = true;
+	bool bTekken6ModQuickMatch = true;  // v1.0.8: QUICK MATCH in the Network menu
 	int iRollbackProfile;  // 0 Standard, 1 Prioritize Response, 2 Prioritize Fluidity.
 	int iRollbackTransport = 0;  // 0 Auto (direct UDP + relay fallback), 1 Off (normal connection, like v1.0.6.2).
 	std::string sTekken6RollbackCoreProbe;  // Explicit launch-only localhost experiment.
@@ -953,6 +959,8 @@ private:
 };
 
 std::string CreateRandMAC();
+// Not when others cannot send to it: a wrong form, only zeros, or an address of a group.
+bool IsUsableMAC(const std::string &mac);
 std::string DefaultProAdhocServer();
 
 // TODO: Find a better place for this.

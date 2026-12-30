@@ -34,6 +34,8 @@ default) belongs to neither, so the picker works without the automatic lobby.
   4 stages          all multiplayer stages selectable (the stage memory budget and
                     loader stay: the rank overlay's per-frame hook goes through it)
   8 rank overlay    the rank meter hooks
+  16 Quick Match    the QUICK MATCH row of the Network menu (2026-12-25, v1.0.8). Its code is
+                    in quick_match/, compiled here; it is asleep until the row is chosen.
 The combo display stays off whatever the switches.
 
 Version 4 (2026-12-24, user: "when the new modded iso only adds only the lobby
@@ -132,6 +134,7 @@ SEL_ROLLTEXT, SEL_PUBTEXT, SEL_ROOMTEXT = SEL_DATA + 0x30, SEL_DATA + 0x58, SEL_
 SEL_UPDATE, SEL_INPUT, SEL_VTABLE = 0x08A086EC, 0x088AA658, 0x08BC0280
 SEL_EMPTY_DRAW = 0x08A086E4         # original slot 15: jr ra
 BATTLE_LOBBY_ENTRY = 0x08BEB640
+QUICK_ENTRY = 0x08BE87C0            # row 118
 LABEL_VTABLE, LABEL_DRAW = 0x08BB16E8, 0x0897BA00
 BASETEXT = b"   BATTLE LOBBY\0"
 ROLLTEXT = b"  |  L/R: ROLLBACK LOBBY\0"
@@ -231,7 +234,10 @@ def selector_v2(target):
     stub_at = (SEL_BASE + len(update) + 15) & ~15
     s = _Asm(stub_at)
     s.lw('t0', 4, 'a0'); s.beq('t0', 'z', 'orig')
-    s.lw('t1', 0x70, 't0'); s.li('t2', BATTLE_LOBBY_ENTRY); s.bne('t1', 't2', 'orig')
+    # The list's own entry is its first row: BATTLE LOBBY, or QUICK MATCH since v1.0.8.
+    s.lw('t1', 0x70, 't0'); s.li('t2', BATTLE_LOBBY_ENTRY); s.beq('t1', 't2', 'network')
+    s.li('t2', QUICK_ENTRY); s.bne('t1', 't2', 'orig')
+    s.label('network')
     # Update 72: every label of the NETWORK menu has that container as parent
     # (DATA EXCHANGE got the text too), so the label must also be BATTLE LOBBY's
     # own: its text starts with "   BATTLE LOBBY" (word aligned at +92).
@@ -271,7 +277,7 @@ def selector_v2(target):
     return bytes(t)
 
 
-FEATURE_LOBBY, FEATURE_SELECTOR, FEATURE_STAGES, FEATURE_RANK = 1, 2, 4, 8
+FEATURE_LOBBY, FEATURE_SELECTOR, FEATURE_STAGES, FEATURE_RANK, FEATURE_QUICK = 1, 2, 4, 8, 16
 # (address, length): where each feature changes the original executable.
 SELECTOR_SPOTS = [(SEL_VTABLE + 14 * 4, 4), (LABEL_VTABLE + 5 * 4, 4)]
 STAGE_SPOTS = [(0x08930610, 4), (0x08932498, 4), (0x089324B8, 4), (0x08932570, 4), (0x08932594, 4),
@@ -280,6 +286,205 @@ RANK_SPOTS = [(0x0883ADAC, 8), (0x0883AEDC, 8), (0x0892B16C, 8), (0x08970590, 8)
 # The rank overlay took the first two instructions of the stage build's per-frame
 # hook (lui/ori v0, 08BFDAF0) and runs them itself; off puts them back.
 RANK_HOOK = (0x08C65000, struct.pack("<II", 0x0A319800, 0), struct.pack("<II", 0x3C0208BF, 0x3442DAF0))
+
+
+# Quick Match (v1.0.8). The menu row is the one of the user's ranked match ISO: the game's
+# unused GRAYOUT_TEST row 118 becomes the first row of the Network menu.
+QUICK_BASE, QUICK_END = 0x08C69000, 0x08C70000
+MENU_ROWS, MENU_STRINGS = 0x08BE5B80, 0x08BEB7C0   # 96 bytes a row; 12 text pointers a row
+MENU_SWITCHES = (0x08BBCFFC, 0x08BBD3C8, 0x08BBD794)  # code for row n at [n - 3]: chosen, ...
+QUICK_ROW, PLAYERS_ROW, LOBBY_ROW, NETWORK_ROW = 118, 117, 242, 241
+
+
+def compile_quick(zig, linker, work, target_exe, base=QUICK_BASE):
+    """Compiles quick_match/ at `base`: (code, symbols)."""
+    import re, subprocess, tempfile
+    source = Path(__file__).resolve().parent / "quick_match"
+    script = (source / "quick_match.ld").read_text()
+    busy = elf_symbols((work / "lobby-system" / "native" / "native_adapter-mips.elf").read_bytes())["initializing"]
+    if f"lobby_busy = 0x{busy:08X};" not in script:
+        raise SystemExit(f"quick_match.ld: lobby_busy must be 0x{busy:08X}")
+    # One word of the controller's code tells whether it is there.
+    first = word(target_exe, int(re.search(r"lobby_code = (0x[0-9A-F]+);", script).group(1), 16), LOAD_ADDRESS)
+    if not first or first >> 26 in (2, 3, 15):  # must be the same wherever the controller is
+        raise SystemExit("quick_match.ld: lobby_code cannot identify the lobby controller")
+    script = re.sub(r"0x08C[67][0-9A-F]{4}", lambda m: f"0x{int(m.group(), 16) + base - QUICK_BASE:08X}", script)
+    target = [f"-DLOBBY_CODE_WORD=0x{first:08X}u", "-target", "mipsel-freestanding", "-mcpu=mips2+noabicalls", "-msoft-float", "-mno-abicalls", "-fno-pic"]
+    flags = ["-G0", "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fno-unwind-tables",
+             "-fno-asynchronous-unwind-tables", "-Os", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Werror"]
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        (folder / "link.ld").write_text(script)
+        names = ("quick_match.c", "quick_match_ui.c", "quick_match_hooks.S")
+        for name in names:
+            extra = flags if name.endswith(".c") else []
+            subprocess.run([str(zig), "cc", *target, *extra, "-c", str(source / name), "-o", str(folder / (name + ".o"))], check=True)
+        subprocess.run([str(linker), "-m", "elf32ltsmip", "--build-id=none", "-T", str(folder / "link.ld"), "-o", str(folder / "out.elf"),
+                        *(str(folder / (name + ".o")) for name in names)], check=True)
+        data = (folder / "out.elf").read_bytes()
+    return elf_image(data, base, QUICK_END - QUICK_BASE), elf_symbols(data)
+
+
+def elf_sections(data):
+    shoff, = struct.unpack_from("<I", data, 32)
+    size, count = struct.unpack_from("<2H", data, 46)
+    return [struct.unpack_from("<10I", data, shoff + i * size) for i in range(count)]
+
+
+def elf_image(data, base, size):
+    image = bytearray(size)
+    for s in elf_sections(data):
+        if s[2] & 2 and s[5] and s[1] != 8:
+            image[s[3] - base:s[3] - base + s[5]] = data[s[4]:s[4] + s[5]]
+    return bytes(image)
+
+
+def elf_symbols(data):
+    sections, out = elf_sections(data), {}
+    for s in sections:
+        if s[1] != 2:
+            continue
+        names = sections[s[6]][4]
+        for at in range(s[4], s[4] + s[5], 16):
+            name, value = struct.unpack_from("<2I", data, at)
+            out[data[names + name:data.index(b"\0", names + name)].decode()] = value
+    return out
+
+
+def quick_edits(base, symbols):
+    """(address, bytes before, bytes after) for the menu row and the hooks."""
+    at = lambda address, n: base[address - LOAD_ADDRESS:address - LOAD_ADDRESS + n]
+    row = lambda n: MENU_ROWS + 96 * n
+    jump = lambda name, link=0: (3 if link else 2) << 26 | symbols[name] >> 2 & 0x3FFFFFF
+    out = []
+    edit = lambda address, before, after: out.append((address, before, after))
+    # The row leaves its old (never shown) list ...
+    edit(row(103) + 8, words(17), words(15))
+    edit(row(116) + 24, words(117), words(119))
+    edit(row(119) + 20, words(118), words(116))
+    # ... and goes in front of BATTLE LOBBY, looking like it.
+    edit(row(NETWORK_ROW) + 8, words(2, 3, LOBBY_ROW), words(4, 3, QUICK_ROW))
+    edit(row(LOBBY_ROW) + 20, words(0), words(PLAYERS_ROW))
+    edit(row(QUICK_ROW), at(row(QUICK_ROW), 96), words(QUICK_ROW, NETWORK_ROW, 0, 2, 0, 0, PLAYERS_ROW, QUICK_ROW * 12) + at(row(LOBBY_ROW) + 32, 64))
+    # Behind it PLAYER LOBBY, in another row that is never shown (MODE_GAME_WATCH).
+    edit(row(PLAYERS_ROW), at(row(PLAYERS_ROW), 96), words(PLAYERS_ROW, NETWORK_ROW, 0, 2, 0, QUICK_ROW, LOBBY_ROW, PLAYERS_ROW * 12) + at(row(LOBBY_ROW) + 32, 64))
+    # From the main menu it opens on QUICK MATCH, not on BATTLE LOBBY: when the game starts, when NETWORK is
+    # chosen, and when the rows are forgotten. On the way back from one of its pages it is still the last row.
+    for spot in (0x089EB300, 0x089EBDC8, 0x089ECA18):
+        edit(spot, words(0x24030000 | LOBBY_ROW), words(0x24030000 | QUICK_ROW))
+    for number, name, text, hook in ((QUICK_ROW, "qm_name_id", "qm_help_id", "qm_row_hook"), (PLAYERS_ROW, "qm_lobby_id", "qm_lobby_help_id", "qm_lobby_row_hook")):
+        texts = MENU_STRINGS + (number * 12 + 2) * 4
+        edit(texts, at(texts, 16), words(symbols[name], symbols[name], symbols[text], symbols[text]))
+        for n, table in enumerate(MENU_SWITCHES):
+            spot = table + 4 * (number - 3)
+            edit(spot, at(spot, 4), words(symbols[hook]) if n == 0 else at(table + 4 * (LOBBY_ROW - 3), 4))
+    # Hooks.
+    edit(0x08970398, words(0x10400041, 0x30A5FFFF), words(jump("qm_text_hook"), 0))  # where modded ISOs' own hook comes back
+    edit(0x08A086EC, words(0x27BDFFF0, 0xAFB00000), words(jump("qm_menu_hook"), 0))
+    edit(0x08A073B4, words(0x8C460000, 0x2CC303E8), words(jump("qm_submode_hook"), 0))
+    edit(0x08955710, words(0x0E20988C), words(jump("qm_view_hook", 1)))
+    edit(0x08955500, words(0x0E2B2AC5), words(jump("qm_look_hook", 1)))
+    # What the drawing asks the camera: the stage, models facing the camera, lasers, effects, snow, sound.
+    for old, name, spots in ((0x0E2520CA, "qm_draw_direction", (0x088C3CC4, 0x0896AFB0)),
+                             (0x0E251B5B, "qm_draw_place4", (0x088C3D04,)),
+                             (0x0E251B6B, "qm_draw_place", (0x0896AFA0, 0x0889F940, 0x088BEF48)),
+                             (0x0E251AAF, "qm_draw_look", (0x0889F838, 0x088C0B74, 0x089231DC))):
+        for spot in spots:
+            edit(spot, words(old), words(jump(name, 1)))
+    for spot, draw, name in ((0x08B9C1A8, 0x0892C124, "qm_draw_bar"), (0x08B9C1E0, 0x0892C290, "qm_draw_rage")):
+        edit(spot, words(draw), words(symbols[name]))
+    for old, name, spots in ((0x0E20F366, "qm_display_player", (0x0892A634, 0x0892A888, 0x0892AF1C, 0x0892B08C, 0x0892DC94, 0x0892E0A0, 0x0892EBB0)),
+                             (0x0E20F40C, "qm_display_wins", (0x0892DDA4, 0x0892DF08, 0x0892DF24)),
+                             (0x0E20F420, "qm_display_losses", (0x0892DDC0, 0x0892DF34, 0x0892DF4C))):
+        for spot in spots:
+            edit(spot, words(old), words(jump(name, 1)))
+    for spot in (0x0892E36C, 0x0892E3A0):  # online the two names are ready made texts, 0xEF and 0xF0
+        edit(spot, words(0x0E264F94), words(jump("qm_name_hook", 1)))
+    edit(0x0894CE58, words(0x8C620268, 0x14400067), words(jump("qm_side_fight"), 0))
+    for spot, old, name in ((0x0894DBAC, 0x8E220268, "qm_side_throw"), (0x0894E770, 0x8CA30268, "qm_side_attack"), (0x0894EACC, 0x8E430268, "qm_side_close")):
+        edit(spot, words(old), words(jump(name, 1)))
+    edit(0x088CD100, words(0xAEC401D4, 0x10A00024), words(jump("qm_side_move"), 0))
+    edit(0x088CD260, words(0x50A0FFCB, 0x84620006), words(jump("qm_side_move_id"), 0))
+    edit(0x088CD26C, words(0x0A233441), words(0x0A233442))  # behind the choice, which is a jump of ours now
+    edit(0x08A15388, words(0x0E28DA77), words(jump("qm_rematch_host_hook", 1)))
+    edit(0x08A15170, words(0x0E28DA77), words(jump("qm_rematch_guest", 1)))
+    # A player lobby has a fourth row there: the buttons, the drawing and the window's height.
+    edit(0x08A15404, words(0x0E28D617), words(jump("qm_rematch_buttons", 1)))
+    edit(0x08A35D48, words(0x0E28E0D8), words(jump("qm_rematch_rows", 1)))
+    edit(0x08A366C0, words(0x24060055), words(jump("qm_rematch_size_hook")))
+    edit(0x08A2C290, words(0x8C440150, 0x2403000A), words(jump("qm_opponent_hook", 1), 0))
+    edit(0x089196B4, words(0x8E230064, 0x10650005), words(jump("qm_result_hook"), 0))
+    edit(0x08A2C220, words(0x8C430010, 0x8C6202CC), words(jump("qm_lost_box", 1), 0))
+    edit(0x08BC1020 + 56, words(0x08A0F080), words(symbols["qm_lobby_step"]))
+    for spot in (0x08A29E1C, 0x08A29F58, 0x08A2A5D4, 0x08A2B904, 0x08A2C558):
+        edit(spot, words(0x0E28A6FB), words(jump("qm_exchange", 1)))
+    edit(0x08A2A748, words(0x8E22B8F4, 0x8C430118), words(jump("qm_battle_start_hook", 1), 0))
+    # The lobby's screens on the way into the fight: their texts, windows and "please wait" boxes.
+    for table, draw, name in ((0x08BC0310, 0x08A09240, "qm_lobby_draw"), (0x08BC1558, 0x08A10A78, "qm_rematch_draw"),
+                              (0x08BC0E90, 0x08A0C56C, "qm_invite_draw"), (0x08BC0D00, 0x08A0C72C, "qm_answer_draw")):
+        edit(table + 60, words(draw), words(symbols[name]))
+    edit(0x0897F6F4, words(0x0040F809), words(jump("qm_window_draw_hook", 1)))
+    # Before a rematch: no "Get ready" and no VS, only the "Please wait..." window, and that stays.
+    edit(0x0892EE54, words(0x27BDFFF0, 0xAFB10004), words(jump("qm_names_draw_hook"), 0))
+    edit(0x08984B9C, words(0x30A500FF, 0x00051080), words(jump("qm_window_close_hook"), 0))
+    edit(0x089276B8, words(0x00801021, 0x8C840064), words(jump("qm_picture_draw_hook"), 0))
+    edit(0x08896904, words(0x0E25B818), words(jump("qm_print_hook", 1)))
+    for spot in (0x08A0AC80, 0x08A0AD40, 0x08A0B920, 0x08A0B9D8, 0x08A0BCB0, 0x08A0BD68, 0x08A0EBAC, 0x08A14C7C):
+        edit(spot, words(0x0E28E01F), words(jump("qm_progress_box", 1)))
+    edit(0x08A38054, words(0x3C0208C0, 0x8C43DAF0), words(jump("qm_box_is_open"), 0))
+    edit(0x08A15014, words(0x0E28E015), words(jump("qm_returning_open", 1)))
+    edit(0x08A14930, words(0x0E28E015), words(jump("qm_rematch_open", 1)))
+    edit(0x08A149D4, words(0x0E28DFBF), words(jump("qm_rematch_answer", 1)))
+    edit(0x08969BB0, words(0x0E223452), words(jump("qm_part_hook", 1)))
+    for spot, old in ((0x0893D620, 0x8C92006C), (0x0893D8B4, 0x8C920084)):
+        edit(spot, words(old), words(jump("qm_select_hook", 1)))
+    edit(0x0893ABBC, words(0x8C440004, 0x8C65AF80), words(jump("qm_percent_hook", 1), 0))
+    for spot in (0x08929BE4, 0x0892A088):
+        edit(spot, words(0x24120040, 0x2411003F), words(jump("qm_lamps_hook", 1), 0))
+    edit(0x0894831C, words(0x00A02021, 0x0A25206E), words(jump("qm_side"), 0))
+    edit(0x08A35B94, words(0x27BDFFE0, 0xAFB00000), words(jump("qm_label_hook"), 0))
+    edit(0x08A2DB7C, words(0x27BDFEC0, 0xAFB50124), words(jump("qm_message_hook"), 0))
+    edit(0x08A0F3F4, words(0x00401821, 0x24020002), words(jump("qm_pick_hook"), 0))
+    for spot in (0x08A0F928, 0x08A10154):
+        edit(spot, words(0x0E28E015), words(jump("qm_box_open", 1)))
+    for spot in (0x08A0F938, 0x08A1017C):
+        edit(spot, words(0x0E28DFBF), words(jump("qm_box_answer", 1)))
+    edit(0x08A0EF9C, words(0x0E28E015), words(jump("qm_leave_open", 1)))
+    edit(0x08A0EFAC, words(0x0E28DFBF), words(jump("qm_leave_answer", 1)))
+    edit(0x08A0EF38, words(0x0E271841), words(jump("qm_leave_done", 1)))
+    edit(0x08A10434, words(0x0E28D060), words(jump("qm_settings", 1)))
+    return out
+
+
+def install_quick(target, base, code, symbols):
+    """Quick Match in the executable; its place there must be unused."""
+    t = bytearray(target)
+    at = QUICK_BASE - LOAD_ADDRESS
+    if any(t[at:at + len(code)]):
+        raise SystemExit("Quick Match: its place is not free")
+    t[at:at + len(code)] = code
+    for address, before, after in quick_edits(base, symbols):
+        at = address - LOAD_ADDRESS
+        if t[at:at + len(before)] != before or len(before) != len(after):
+            raise SystemExit(f"Quick Match: unexpected bytes at {address:08X}")
+        t[at:at + len(after)] = after
+    return bytes(t)
+
+
+def quick_spots(base, symbols):
+    """The places that really change, whole words."""
+    out = []
+    for address, before, after in quick_edits(base, symbols):
+        run = None
+        for i in range(0, len(before), 4):
+            if before[i:i + 4] == after[i:i + 4]:
+                run = None
+            elif run is None:
+                run = len(out)
+                out.append((address + i, 4))
+            else:
+                out[run] = (out[run][0], out[run][1] + 4)
+    return out
 
 
 def lobby_spots(work):
@@ -293,12 +498,12 @@ def lobby_spots(work):
     return spots
 
 
-def feature_groups(base, target, work):
+def feature_groups(base, target, work, quick):
     """Feature bit -> [(offset, on bytes, off bytes)], checked to be disjoint."""
     D = LOAD_ADDRESS
     groups = {}
     for bit, spots in ((FEATURE_SELECTOR, SELECTOR_SPOTS), (FEATURE_LOBBY, lobby_spots(work)),
-                       (FEATURE_STAGES, STAGE_SPOTS), (FEATURE_RANK, RANK_SPOTS)):
+                       (FEATURE_STAGES, STAGE_SPOTS), (FEATURE_RANK, RANK_SPOTS), (FEATURE_QUICK, quick)):
         runs = []
         for address, length in sorted(set(spots)):
             at = address - D
@@ -383,6 +588,25 @@ def scan_relocations(blob, base, code, pointers):
     return out
 
 
+def compare_links(first, second, base):
+    """The same code linked at `base` and ADDON_STEP higher: the words that differ are the relocations."""
+    out = []
+    for at in range(0, len(first), 4):
+        a, b = struct.unpack_from("<I", first, at)[0], struct.unpack_from("<I", second, at)[0]
+        if a == b:
+            continue
+        if b - a == ADDON_STEP:
+            kind = RELOC_WORD
+        elif a >> 26 in (2, 3) and b - a == ADDON_STEP >> 2:
+            kind = RELOC_JUMP
+        elif a >> 26 == 15 and b - a == ADDON_STEP >> 16:
+            kind = RELOC_LUI
+        else:
+            raise SystemExit(f"unknown relocation at {base + at:08X}")
+        out.append((base + at, kind))
+    return out
+
+
 def lobby_relocations(blob, native, linker):
     """Links the lobby controller at two addresses: the words that differ are the relocations."""
     import re, subprocess, tempfile
@@ -409,20 +633,7 @@ def lobby_relocations(blob, native, linker):
     stubs = 0x08C7F000 - LOBBY_BASE  # import stubs and ids: constants, not part of the link
     if images[0][:stubs] != blob[:stubs]:
         raise SystemExit("the lobby link does not rebuild the shipped lobby code")
-    out = []
-    for at in range(0, stubs, 4):
-        a, b = struct.unpack_from("<I", images[0], at)[0], struct.unpack_from("<I", images[1], at)[0]
-        if a == b:
-            continue
-        if b - a == ADDON_STEP:
-            kind = RELOC_WORD
-        elif a >> 26 in (2, 3) and b - a == ADDON_STEP >> 2:
-            kind = RELOC_JUMP
-        elif a >> 26 == 15 and b - a == ADDON_STEP >> 16:
-            kind = RELOC_LUI
-        else:
-            raise SystemExit(f"unknown relocation at {LOBBY_BASE + at:08X}")
-        out.append((LOBBY_BASE + at, kind))
+    out = compare_links(images[0][:stubs], images[1][:stubs], LOBBY_BASE)
     # The controller calls its import stubs (08C7F000...) by number, which linking elsewhere
     # does not change: add those, then make sure nothing is left that points at the old place.
     found = {at for at, _ in out}
@@ -460,7 +671,7 @@ def check_moved(blob, start, code_end, name):
         raise SystemExit(f"{name}: still points at its old place: " + ", ".join(f"{a:08X}->{v:08X}" for a, v in left[:8]))
 
 
-def build_addons(base, target, work, linker):
+def build_addons(base, target, work, linker, quick, quick_relocations, quick_code_end):
     D = LOAD_ADDRESS
     cut = lambda data, lo, hi: bytes(data[lo - D:hi - D])
     stage_blob = bytearray(cut(target, STAGE_BASE, STAGE_END))
@@ -479,6 +690,7 @@ def build_addons(base, target, work, linker):
          scan_relocations(stage_blob, STAGE_BASE, [(STAGE_BASE, 0x08C64800), (0x08C65800, 0x08C65C00)], [(0x08C64800, 0x08C65000)]),
          [(a, n, 0) for a, n in STAGE_SPOTS + STAGE_MEMORY] + [(*STAGE_WATCH, SPOT_WATCH)] +
          [(a, n, SPOT_OPTIONAL) for a, n in PRACTICE_SPOTS]),
+        (FEATURE_QUICK, QUICK_BASE, cut(target, QUICK_BASE, QUICK_END), quick_relocations, [(a, n, 0) for a, n in quick]),
     ]
     # Every change of the mod belongs to one add-on, or to the rank overlay, which modded ISOs do not get.
     covered = {i for a, n in RANK_SPOTS + [FRAME_HOOK, (D + 68, 8)] for i in range(a, a + n)}
@@ -503,7 +715,7 @@ def build_addons(base, target, work, linker):
                     moved.append((at, RELOC_LUI))
             body += struct.pack("<III", lo, hi - lo, flags) + before + move(after, lo, moved)
         moved_blob = move(blob, start, relocations)
-        code_end = {FEATURE_LOBBY: 0x08C7AE20, FEATURE_SELECTOR: SEL_DATA, FEATURE_STAGES: 0x08C65C00}[feature]
+        code_end = {FEATURE_LOBBY: 0x08C7AE20, FEATURE_SELECTOR: SEL_DATA, FEATURE_STAGES: 0x08C65C00, FEATURE_QUICK: quick_code_end}[feature]
         check_moved(moved_blob, start, code_end, f"feature {feature}")
         flags = ADDON_MOVES_HEAP if feature == FEATURE_STAGES else 0
         out += struct.pack("<IIII", feature, flags, start + ADDON_SHIFT, len(blob)) + moved_blob
@@ -518,7 +730,7 @@ def build_addons(base, target, work, linker):
 
 def pack_features(groups):
     out = struct.pack("<I", len(groups))
-    for bit in (FEATURE_SELECTOR, FEATURE_LOBBY, FEATURE_STAGES, FEATURE_RANK):
+    for bit in (FEATURE_SELECTOR, FEATURE_LOBBY, FEATURE_STAGES, FEATURE_RANK, FEATURE_QUICK):
         runs = groups[bit]
         body = struct.pack("<I", len(runs)) + b"".join(struct.pack("<II", at, len(on)) + on + off for at, on, off in runs)
         packed = zlib.compress(body, 9)
@@ -678,7 +890,7 @@ def apply(asset, base):
 
 def check_features(asset, base, target, groups):
     """Every switch combination gives the target with exactly those spots put back."""
-    for disabled in range(16):
+    for disabled in range(32):
         expected = bytearray(target)
         for bit, runs in groups.items():
             if disabled & bit:
@@ -686,7 +898,7 @@ def check_features(asset, base, target, groups):
                     expected[at:at + len(off)] = off
         if switch_off(asset, apply(asset, base), disabled) != bytes(expected):
             raise SystemExit(f"feature self-check failed for switches-off mask {disabled}")
-    if switch_off(asset, apply(asset, base), 15)[:len(base)] == base:
+    if switch_off(asset, apply(asset, base), 31)[:len(base)] == base:
         raise SystemExit("all switches off should keep the combo display edit and stage memory budget")
 
 
@@ -701,6 +913,7 @@ def main():
     p.add_argument("--upgrade", type=Path,
                    help="an older asset: keep its restore section, rebuild the rest")
     p.add_argument("--linker", type=Path, required=True, help="ld.lld.exe that links the lobby controller")
+    p.add_argument("--zig", type=Path, required=True, help="zig.exe that compiles quick_match/ for the PSP")
     a = p.parse_args()
     base = a.base.read_bytes()[:ELF_SIZE]
     if not hashlib.sha256(base).hexdigest().startswith(BASE_SHA):
@@ -713,8 +926,12 @@ def main():
         raise SystemExit("builder output is not the expected lobby + rank + stages executable")
     target = apply_edits(target)
     target = selector_v2(target)  # Update 70
-    groups = feature_groups(base, target, a.work)
-    tail = pack_features(groups) + build_addons(base, target, a.work, a.linker)
+    code, symbols = compile_quick(a.zig, a.linker, a.work, target)
+    moved, _ = compile_quick(a.zig, a.linker, a.work, target, QUICK_BASE + ADDON_STEP)
+    target = install_quick(target, base, code, symbols)
+    quick = quick_spots(base, symbols)
+    groups = feature_groups(base, target, a.work, quick)
+    tail = pack_features(groups) + build_addons(base, target, a.work, a.linker, quick, compare_links(code, moved, QUICK_BASE), symbols["qm_code_end"])
     runs = runs_between(base, target)
     packed = pack_runs(runs)
     head = (b"T6MD" + struct.pack("<II", 4, len(base)) + hashlib.sha256(base).digest() +
@@ -723,8 +940,12 @@ def main():
         old = a.upgrade.read_bytes()
         packed_size, = struct.unpack_from("<I", old, 80)
         rpacked_size, = struct.unpack_from("<I", old, 84 + packed_size)
-        asset = head + old[84 + packed_size:88 + packed_size + rpacked_size] + tail
-        # The old restore section must also undo what is new in this target.
+        # The old restore section, and the original bytes of what is new in this target.
+        undone = bytearray(base)
+        for offset, d in unpack_runs(old[88 + packed_size:88 + packed_size + rpacked_size]):
+            undone[offset:offset + len(d)] = bytes(b ^ 1 for b in d)
+        rpacked = pack_runs(restore_runs(base, [bytes(undone), target]))
+        asset = head + struct.pack("<I", len(rpacked)) + rpacked + tail
         if apply(asset, base) != target or restore(asset, target) != base:
             raise SystemExit("--upgrade: the restore section does not cover this target")
         check_features(asset, base, target, groups)

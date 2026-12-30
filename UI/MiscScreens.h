@@ -96,9 +96,20 @@ enum class AfterLogoScreen {
 	MEMSTICK_SCREEN_INITIAL_SETUP,
 };
 
+// The wink of the duck, in the intro and in the main menu. t: seconds, the eye closes at 0.
+struct DuckWink {
+	float lid;    // 1: the eye is closed
+	float spark;  // size of the sparks
+	float hand;   // the thumbs up: 0 out of sight below, 1 in its place, a little more on its way there
+};
+constexpr double DUCK_WINK_BEFORE = 0.4, DUCK_WINK_AFTER = 1.05;  // from -BEFORE to AFTER something moves
+DuckWink DuckWinkAt(double t);
+
 class LogoScreen : public UIBaseScreen {
 public:
 	LogoScreen(AfterLogoScreen afterLogoScreen = AfterLogoScreen::DEFAULT);
+	~LogoScreen() override;
+	void deviceLost() override;
 
 	bool key(const KeyInput &key) override;
 	bool touch(const TouchInput &touch) override;
@@ -116,7 +127,10 @@ protected:
 private:
 	void Next();
 	int frames_ = 0;
-	double sinceStart_ = 0.0;
+	double start_ = 0.0;
+	Draw::Texture *duck_ = nullptr;
+	bool duckFailed_ = false;
+	bool winked_ = false;
 	bool switched_ = false;
 	AfterLogoScreen afterLogoScreen_;
 };

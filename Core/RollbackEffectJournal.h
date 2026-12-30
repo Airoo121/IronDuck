@@ -106,6 +106,19 @@ public:
 		return true;
 	}
 
+	// The replay has reached its end just before the last recorded operation. Hands that one out, so that the
+	// caller can deliver it when it is due, and forgets it: it will be recorded again.
+	bool TakeLastReplay(Request *request, Result *result) {
+		if (!replaying_ || diverged_ || !request || !result || cursor_ + 1 != end_)
+			return false;
+		Entry &entry = entries_[cursor_ % Capacity];
+		*request = entry.request;
+		*result = entry.result;
+		entry = {};
+		end_ = cursor_;
+		return true;
+	}
+
 	// Only after the caller has recovered its pre-replay state.
 	void AbortReplay() { replaying_ = false; diverged_ = false; }
 

@@ -106,6 +106,8 @@ bool __CtrlReplayRollbackHistory(const CtrlRollbackHistoryPtr &history, const Ct
 // Only after the caller verifies its completed logical simulation head.
 bool __CtrlArmRollbackFutureSample(const CtrlRollbackHistoryPtr &history, std::string *error);
 bool __CtrlCanFinishRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error);
+// At the head of a replay whose only missing sample is due a moment later: that sample is delivered after it.
+bool __CtrlFinishBeforeLastSample(const CtrlRollbackHistoryPtr &history);
 bool __CtrlFinishRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error, bool requireReference = true);
 bool __CtrlRetireRollbackHistory(const CtrlRollbackHistoryPtr &history, const CtrlRollbackMarkPtr &oldest, std::string *error);
 bool __CtrlEndRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error);

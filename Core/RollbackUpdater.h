@@ -59,6 +59,8 @@ bool IndicatorVisible();
 // Updater mode, run by a copy of the exe from the temp folder:
 // --rollback-apply-update <pid> <staging dir> <install dir> <old exe> <new exe name>
 constexpr const wchar_t *APPLY_UPDATE_ARG = L"--rollback-apply-update";
+// A program with the old name (RollbackPSPTekken) becomes IronDuck and starts again. True: this one ends.
+bool StartUnderNewName(const std::vector<std::wstring> &args);
 int RunApplyUpdate(const std::vector<std::wstring> &args, size_t flagIndex);
 #endif
 

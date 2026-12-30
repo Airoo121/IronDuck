@@ -223,7 +223,7 @@ bool PreparePackage(const Path &zipFile, const Path &dir, WorkerResult *result) 
 	}
 	if (executables != 1) {
 		zip_close(z);
-		result->error = "The downloaded package does not contain the RollbackPSPTekken program.";
+		result->error = "The downloaded package does not contain the IronDuck program.";
 		return false;
 	}
 
@@ -541,6 +541,27 @@ bool StartProgram(const std::filesystem::path &exe, const std::filesystem::path 
 
 }  // namespace
 
+bool StartUnderNewName(const std::vector<std::wstring> &args) {
+	namespace fs = std::filesystem;
+	const fs::path oldExe = ExePath();
+	if (!RollbackUpdate::HasOldName(ConvertWStringToUTF8(oldExe.filename().wstring()))) return false;
+	const fs::path newExe = oldExe.parent_path() / ConvertUTF8ToWString(ROLLBACK_APP_NAME " " ROLLBACK_APP_VERSION ".exe");
+	// Windows lets a running program change its own name. Never writes over another file.
+	if (!MoveFileW(oldExe.c_str(), newExe.c_str())) return false;
+	std::wstring command = Quote(newExe.wstring());
+	for (size_t i = 1; i < args.size(); ++i) command += L" " + Quote(args[i]);
+	STARTUPINFOW si{};
+	si.cb = sizeof(si);
+	PROCESS_INFORMATION pi{};
+	if (!CreateProcessW(newExe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+		MoveFileW(newExe.c_str(), oldExe.c_str());
+		return false;
+	}
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	return true;
+}
+
 int RunApplyUpdate(const std::vector<std::wstring> &args, size_t flagIndex) {
 	namespace fs = std::filesystem;
 	if (args.size() < flagIndex + 6) return 2;
@@ -564,7 +585,7 @@ int RunApplyUpdate(const std::vector<std::wstring> &args, size_t flagIndex) {
 	std::error_code ec;
 	if (!fs::is_directory(staging, ec) || !fs::is_directory(installDir, ec) || !fs::exists(staging / newExeName, ec)) {
 		UpdateLog(log, L"Missing staging, install folder or new program");
-		MessageBoxW(nullptr, L"The update files are missing. RollbackPSPTekken was not changed.", L"RollbackPSPTekken update", MB_OK | MB_ICONERROR);
+		MessageBoxW(nullptr, L"The update files are missing. IronDuck was not changed.", L"IronDuck update", MB_OK | MB_ICONERROR);
 		StartProgram(oldExe, installDir);
 		return 1;
 	}
@@ -607,7 +628,7 @@ int RunApplyUpdate(const std::vector<std::wstring> &args, size_t flagIndex) {
 		}
 		UpdateLog(log, L"Update rolled back");
 		MessageBoxW(nullptr, L"The update could not be installed, so the previous version was kept.\n\n"
-			L"Make sure RollbackPSPTekken is in a folder you can write to, then try again.", L"RollbackPSPTekken update", MB_OK | MB_ICONERROR);
+			L"Make sure IronDuck is in a folder you can write to, then try again.", L"IronDuck update", MB_OK | MB_ICONERROR);
 		StartProgram(oldExe, installDir);
 		return 1;
 	}
@@ -623,7 +644,7 @@ int RunApplyUpdate(const std::vector<std::wstring> &args, size_t flagIndex) {
 	fs::remove(work / L"update.zip", ec);
 	UpdateLog(log, L"Update installed: " + newExe.wstring());
 	if (!StartProgram(newExe, installDir)) {
-		MessageBoxW(nullptr, L"The update was installed, but RollbackPSPTekken could not be started. Start it from its folder.", L"RollbackPSPTekken update", MB_OK | MB_ICONWARNING);
+		MessageBoxW(nullptr, L"The update was installed, but IronDuck could not be started. Start it from its folder.", L"IronDuck update", MB_OK | MB_ICONWARNING);
 	}
 	return 0;
 }

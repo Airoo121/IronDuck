@@ -12,7 +12,7 @@ public:
 
 protected:
 	ViewLayoutMode LayoutMode() const override { return ViewLayoutMode::ApplyInsets; }
-	std::string_view GetTitle() const override { return "About Tekken 6 Rollback PPSSPP"; }
+	std::string_view GetTitle() const override { return "About IronDuck"; }
 	void CreateDialogViews(UI::ViewGroup *parent) override;
 	const char *tag() const override { return "RollbackAbout"; }
 };

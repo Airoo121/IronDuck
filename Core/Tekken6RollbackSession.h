@@ -50,6 +50,8 @@ NetcodeStatus GetNetcodeStatus();
 // The match is stopped at the prediction limit until the opponent's inputs arrive, and the
 // game runs at a quarter of its speed. For the sound output; any thread.
 bool WaitingForOpponent();
+// A fight with rollback runs, or the pause between two of its rounds. Any thread.
+bool InRollbackFight();
 // Emu thread, every flip: while a rollback match runs, settings that let the two
 // players' games drift apart are held at safe values (the player's own come back
 // afterwards, and settings files keep them), and Android holds low-latency Wi-Fi.

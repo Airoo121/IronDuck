@@ -242,6 +242,8 @@ private:
 	void CompShiftVar(MIPSOpcode op, Arm64Gen::ShiftType shiftType);
 	void CompVrotShuffle(u8 *dregs, int imm, VectorSize sz, bool negSin);
 	void CompVV2OpCall(MIPSOpcode op);
+	void MulAdd(Arm64Gen::ARM64Reg d, Arm64Gen::ARM64Reg a, Arm64Gen::ARM64Reg b, Arm64Gen::ARM64Reg c, Arm64Gen::ARM64Reg scratch);
+	void MulSub(Arm64Gen::ARM64Reg d, Arm64Gen::ARM64Reg a, Arm64Gen::ARM64Reg b, Arm64Gen::ARM64Reg c, Arm64Gen::ARM64Reg scratch);
 	void LoadVAfterCallFlush(Arm64Gen::ARM64Reg dest, u8 vreg);
 
 	void ApplyPrefixST(u8 *vregs, u32 prefix, VectorSize sz);

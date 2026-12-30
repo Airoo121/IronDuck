@@ -128,11 +128,12 @@ private:
 
 // v1.0.6.2: the Tekken 6 Enhanced Features switches, edited together in one pop-up.
 struct Tekken6FeatureSwitches {
-	bool enabled, lobby, selector, stages, rank;
+	bool enabled, lobby, selector, stages, rank, quickMatch;
 	static Tekken6FeatureSwitches FromConfig();
 	void ToConfig() const;
 	bool operator==(const Tekken6FeatureSwitches &o) const {
-		return enabled == o.enabled && lobby == o.lobby && selector == o.selector && stages == o.stages && rank == o.rank;
+		return enabled == o.enabled && lobby == o.lobby && selector == o.selector && stages == o.stages && rank == o.rank &&
+			quickMatch == o.quickMatch;
 	}
 };
 

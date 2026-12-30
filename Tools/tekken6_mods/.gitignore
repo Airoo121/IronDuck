@@ -1,0 +1,18 @@
+# Never upload the game: these are, or contain, Tekken 6's own program.
+*.bin
+*.BIN
+*.iso
+*.ISO
+*manifest*.json
+*.jsonl
+*disassembly*
+# made by the build
+*.o
+*.elf
+*.dll
+*.exp
+*.lib
+*.obj
+*report*.json
+target-build.json
+__pycache__/

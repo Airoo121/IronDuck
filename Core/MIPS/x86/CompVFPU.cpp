@@ -672,7 +672,8 @@ void Jit::Comp_VDot(MIPSOpcode op) {
 	// conversion costs from/to SIMD form. However, the SSE4.1 DPPS may be worth it.
 	// Benchmarking will have to decide whether to enable this on < SSE4.1. Also a HADDPS version
 	// for SSE3 could be written.
-	if (fpr.TryMapDirtyInInVS(dregs, V_Single, sregs, sz, tregs, sz)) {
+	// DPPS adds four products in pairs, ARM one after the other.
+	if (!(sameMathEverywhere && sz == V_Quad) && fpr.TryMapDirtyInInVS(dregs, V_Single, sregs, sz, tregs, sz)) {
 		switch (sz) {
 		case V_Pair:
 			if (cpu_info.bSSE4_1) {

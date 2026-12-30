@@ -53,6 +53,7 @@
 
 #include "UI/ControlMappingScreen.h"
 #include "UI/Background.h"
+#include "UI/BackgroundAudio.h"
 #include "UI/DisplayLayoutScreen.h"
 #include "UI/EmuScreen.h"
 #include "UI/GameSettingsScreen.h"
@@ -389,21 +390,63 @@ void LogoScreen::Next() {
 	}
 }
 
-const float logoScreenSeconds = 2.5f;
+// The intro: the duck shoots in with its earlier frames behind it, goes too far, and is wound back.
+// Then it winks and gives a thumbs up.
+static constexpr double INTRO_SECONDS = 4.0, INTRO_FADE = 0.35, WINK = 2.15;
+
+// Parts of assets/ui_images/duck_intro.png: place in the sheet, size, and place in the logo (768 x 768).
+struct DuckPart { float u, v, w, h, x, y; };
+static constexpr float DUCK_SHEET = 1024.0f, DUCK_CENTER = 384.0f, DUCK_TOP = 143.0f, DUCK_BOTTOM = 687.0f;
+static constexpr DuckPart DUCK_FRONT{ 2, 2, 510, 424, 40, 136 }, DUCK_GHOSTS[2]{ { 516, 2, 346, 424, 294, 136 }, { 2, 430, 347, 424, 380, 136 } }, DUCK_EYE{ 516, 430, 113, 70, 250, 254 };
+static constexpr DuckPart DUCK_ARROWS[3]{ { 516, 520, 86, 98, 243, 594 }, { 626, 520, 85, 98, 336, 594 }, { 736, 520, 85, 98, 428, 594 } };
+
+static constexpr DuckPart DUCK_LID{ 640, 430, 112, 72, 250, 253 }, DUCK_HAND{ 516, 634, 161, 380, -18, 432 }, DUCK_ARM{ 516, 1008, 161, 4, -18, 806 }, DUCK_STAR{ 720, 640, 124, 124, 0, 0 };
+
+static float IntroPart(double t, double from, double to) { return (float)std::clamp((t - from) / (to - from), 0.0, 1.0); }
+
+DuckWink DuckWinkAt(double t) {
+	constexpr double OPEN = 0.6;
+	const float u = IntroPart(t, -DUCK_WINK_BEFORE, -0.05) - 1.0f, down = IntroPart(t, OPEN + 0.15, DUCK_WINK_AFTER);
+	return {
+		IntroPart(t, -0.05, 0.0) * (1.0f - IntroPart(t, OPEN, OPEN + 0.05)),
+		sinf(IntroPart(t, 0.0, OPEN - 0.1) * 3.14159f),
+		1.0f + 2.7f * u * u * u + 1.7f * u * u - down * down,
+	};
+}
+
+// How far the duck is from its place, in units of the logo: in from the right, too far, and back.
+static float DuckOffset(double t, float outside) {
+	constexpr float TOO_FAR = -120.0f;
+	if (t < 0.65) {
+		const float left = 1.0f - IntroPart(t, 0.1, 0.65);
+		return TOO_FAR + (outside - TOO_FAR) * left * left * left;
+	}
+	const float back = IntroPart(t, 0.85, 1.3);
+	return TOO_FAR * (1.0f - back * back * (3.0f - 2.0f * back));
+}
 
 LogoScreen::LogoScreen(AfterLogoScreen afterLogoScreen)
 	: afterLogoScreen_(afterLogoScreen) {
 }
 
+LogoScreen::~LogoScreen() {
+	if (duck_) duck_->Release();
+}
+
+void LogoScreen::deviceLost() {
+	if (duck_) duck_->Release();
+	duck_ = nullptr;
+	UIBaseScreen::deviceLost();
+}
+
 void LogoScreen::update() {
 	UIBaseScreen::update();
-	double rate = std::max(30.0, (double)System_GetPropertyFloat(SYSPROP_DISPLAY_REFRESH_RATE));
-
-	if ((double)frames_ / rate > logoScreenSeconds) {
-		Next();
+	// The time begins with the first picture. Without any picture this does not wait forever.
+	if (start_ > 0.0 ? time_now_d() - start_ > INTRO_SECONDS : ++frames_ > 1200) Next();
+	if (!winked_ && !switched_ && start_ > 0.0 && time_now_d() - start_ > WINK) {
+		winked_ = true;
+		if (g_Config.bEnableSound && !g_Config.bDisableWinkSound) g_BackgroundAudio.SFX().Play(UI::UISound::INTRO_WINK, Volume100ToMultiplier(g_Config.iUIVolume));
 	}
-	frames_++;
-	sinceStart_ = (double)frames_ / rate;
 }
 
 void LogoScreen::sendMessage(UIMessage message, const char *value) {
@@ -429,77 +472,88 @@ bool LogoScreen::touch(const TouchInput &touch) {
 }
 
 void LogoScreen::DrawForeground(UIContext &dc) {
-	using namespace Draw;
-
+	if (!duck_ && !duckFailed_) {
+		duck_ = CreateTextureFromFile(dc.GetDrawContext(), "ui_images/duck_intro.png", ImageFileType::PNG, false);
+		duckFailed_ = !duck_;
+	}
+	if (start_ <= 0.0) start_ = time_now_d();
+	const double t = time_now_d() - start_;
 	const Bounds &bounds = GetLayoutBounds(dc);
+	const Bounds &full = dc.GetBounds();
+	const float all = 1.0f - IntroPart(t, INTRO_SECONDS - INTRO_FADE, INTRO_SECONDS);
 
 	dc.Begin();
 
-	float t = (float)sinceStart_ / (logoScreenSeconds / 3.0f);
+	// Duck, arrows, name and three lines, centered as one group.
+	const float duckHeight = std::min(bounds.h * 0.46f, bounds.w * 0.62f), scale = duckHeight / (DUCK_BOTTOM - DUCK_TOP);
+	const float nameHeight = duckHeight * 0.30f, line = std::clamp(bounds.h * 0.052f, 22.0f, 30.0f);
+	const float top = bounds.centerY() - (duckHeight + nameHeight * 1.5f + line * 2.0f) * 0.5f;
+	const float outside = (full.w * 0.5f) / scale + 350.0f;
 
-	float alpha = t;
-	if (t > 1.0f)
-		alpha = 1.0f;
-	float alphaText = alpha;
-	if (t > 2.0f)
-		alphaText = 3.0f - t;
-	uint32_t textColor = colorAlpha(dc.GetTheme().infoStyle.fgColor, alphaText);
-
-	auto cr = GetI18NCategory(I18NCat::PSPCREDITS);
-	auto gr = GetI18NCategory(I18NCat::GRAPHICS);
-	char temp[256];
-
-	const float startY = bounds.centerY() - 70;
-
-	// Manually formatting UTF-8 is fun.  \xXX doesn't work everywhere.
-	snprintf(temp, sizeof(temp), "%s Henrik Rydg%c%crd", cr->T_cstr("created", "Created by"), 0xC3, 0xA5);
-	// Icon + RollbackTekken6 as one group, centered over the lines below.
-	{
-		const ImageID iconID = System_GetPropertyBool(SYSPROP_APP_GOLD) ? ImageID("I_ICON_GOLD") : ImageID("I_ICON");
-		const AtlasImage *iconImg = dc.Draw()->GetAtlas()->getImage(iconID);
-		const AtlasImage *logoImg = dc.Draw()->GetAtlas()->getImage(ImageID("I_LOGO"));
-		const float iconScale = 1.2f;
-		const float iconW = iconImg ? iconImg->w * iconScale : 0.0f;
-		const float gap = 12.0f;
-		const FontStyle *big = UI::GetTextStyle(dc, UI::TextSize::Big);
-		float textW = 0.0f, textH = 0.0f;
-		dc.MeasureText(*big, 1.0f, 1.0f, ROLLBACK_BRAND_NAME, &textW, &textH);
-		float scale = logoImg && textH > 0.0f ? logoImg->h * 1.5f / textH : 2.0f;
-		const float available = bounds.w - 32.0f - iconW - gap;
-		if (textW * scale > available && textW > 0.0f) scale = available / textW;
-		const float groupW = iconW + gap + textW * scale;
-		const float left = bounds.centerX() - groupW * 0.5f;
-		if (System_GetPropertyBool(SYSPROP_APP_GOLD))
-			UI::DrawIconShine(dc, Bounds::FromCenter(left + iconW * 0.5f, startY, 60.0f), 0.7f, true);
-		dc.Draw()->DrawImage(iconID, left + iconW * 0.5f, startY, iconScale, 0xFFFFFFFF, ALIGN_CENTER);
+	if (duck_) {
+		dc.GetDrawContext()->BindTexture(0, duck_);
+		const auto piece = [&](const DuckPart &p, float x, float y, float w, float h, uint32_t color) {
+			dc.Draw()->DrawTexRect(x, y, x + w, y + h, p.u / DUCK_SHEET, p.v / DUCK_SHEET, (p.u + p.w) / DUCK_SHEET, (p.v + p.h) / DUCK_SHEET, color);
+		};
+		const auto left = [&](float x) { return bounds.centerX() + (x - DUCK_CENTER) * scale; };
+		const auto above = [&](float y) { return top + (y - DUCK_TOP) * scale; };
+		const auto part = [&](const DuckPart &p, float offset, uint32_t color) { piece(p, left(p.x + offset), above(p.y), p.w * scale, p.h * scale, color); };
+		// The older a frame, the later it follows.
+		part(DUCK_GHOSTS[1], DuckOffset(t - 0.16, outside), colorAlpha(0xFFFFFFFF, all));
+		part(DUCK_GHOSTS[0], DuckOffset(t - 0.08, outside), colorAlpha(0xFFFFFFFF, all));
+		part(DUCK_FRONT, DuckOffset(t, outside), colorAlpha(0xFFFFFFFF, all));
+		// The eye lights up when the duck is back in its place.
+		const float flash = IntroPart(t, 1.3, 1.4) * (1.0f - IntroPart(t, 1.4, 1.75));
+		if (flash > 0.0f) part(DUCK_EYE, DuckOffset(t, outside), colorAlpha(0xFFFFFFFF, flash * all));
+		const DuckWink wink = DuckWinkAt(t - WINK);
+		if (wink.lid > 0.0f) part(DUCK_LID, 0.0f, colorAlpha(0xFFFFFFFF, wink.lid * all));
+		// Two sparks fly up with the wink.
+		if (wink.spark > 0.01f) {
+			const float at[2][3] = { { 182.0f, 177.0f, 0.95f }, { 119.0f, 251.0f, 0.5f } };
+			for (const float *s : at) {
+				const float size = DUCK_STAR.w * s[2] * wink.spark * scale;
+				piece(DUCK_STAR, left(s[0]) - size * 0.5f, above(s[1]) - size * 0.5f, size, size, colorAlpha(0xFFFFFFFF, all));
+			}
+		}
+		// The hand comes up from below, a little too high at first, and goes down again.
+		if (wink.hand > 0.0f) {
+			const float low = (bounds.y2() + 40.0f - above(DUCK_HAND.y)) * (1.0f - wink.hand) + 6.0f * scale * sinf((float)(t - WINK) * 9.0f);
+			const float y = above(DUCK_HAND.y) + low, armY = y + (DUCK_ARM.y - DUCK_HAND.y) * scale;
+			piece(DUCK_HAND, left(DUCK_HAND.x), y, DUCK_HAND.w * scale, DUCK_HAND.h * scale, colorAlpha(0xFFFFFFFF, all));
+			if (armY < full.y2()) piece(DUCK_ARM, left(DUCK_ARM.x), armY, DUCK_ARM.w * scale, full.y2() - armY, colorAlpha(0xFFFFFFFF, all));
+		}
+		// The arrows light up one after another while the duck goes back.
+		static constexpr uint32_t COLORS[3] = { 0xFF1AC2FF, 0xFF2AA2CF, 0xFF357A8A };
+		const float arrows = IntroPart(t, 0.65, 0.85);
+		for (int i = 0; i < 3; ++i) {
+			const double on = 0.85 + 0.15 * (2 - i);
+			const float light = IntroPart(t, on, on + 0.05) * (1.0f - IntroPart(t, on + 0.1, on + 0.3));
+			part(DUCK_ARROWS[i], 0.0f, colorAlpha(colorBlend(0xFFE0F6FF, COLORS[i], light), arrows * all));
+		}
 		dc.Flush();
-		dc.SetFontStyle(*big);
-		dc.SetFontScale(scale, scale);
-		dc.DrawText(ROLLBACK_BRAND_NAME, left + iconW + gap, startY, colorAlpha(0xFFFFFFFF, alpha), ALIGN_LEFT | ALIGN_VCENTER);
-		dc.Flush();
+		dc.RebindTexture();
 	}
-	(void)temp;
-	dc.SetFontScale(1.0f, 1.0f);
+
+	const float name = IntroPart(t, 1.3, 1.65), lines = IntroPart(t, 1.6, 1.95) * all;
+	{
+		const FontStyle *big = UI::GetTextStyle(dc, UI::TextSize::Big);
+		float w = 0.0f, h = 0.0f;
+		dc.SetFontStyle(*big);
+		dc.MeasureText(*big, 1.0f, 1.0f, ROLLBACK_BRAND_NAME, &w, &h);
+		const float textScale = w > 0.0f && h > 0.0f ? std::min(nameHeight / h, (bounds.w - 32.0f) / w) : 1.0f;
+		dc.SetFontScale(textScale, textScale);
+		dc.DrawText(ROLLBACK_BRAND_NAME, bounds.centerX(), top + duckHeight + nameHeight * 0.85f + 14.0f * (1.0f - name) * (1.0f - name), colorAlpha(0xFFFFFFFF, name * all), ALIGN_CENTER);
+		dc.SetFontScale(1.0f, 1.0f);
+	}
+	dc.SetFontStyle(*UI::GetTextStyle(dc, UI::TextSize::Small));
+	const float y = top + duckHeight + nameHeight * 1.5f + line * 0.5f;
+	dc.DrawText(ROLLBACK_APP_VERSION, bounds.centerX(), y, colorAlpha(0xFF1AC2FF, lines), ALIGN_CENTER);
+	dc.DrawText(ROLLBACK_TAGLINE, bounds.centerX(), y + line, colorAlpha(0xFFFBF5E2, lines), ALIGN_CENTER);
+	// PPSSPP is GPL 2.0 or later, and with aemu_postoffice, libkirk and xBRZ (GPL 3.0) the whole app is
+	// GPL 3.0 or later. A modified version must keep such a notice.
+	const bool tall = bounds.h > bounds.w;  // two short lines, beside the arm
+	dc.DrawText(tall ? "Based on PPSSPP\nFree Software under GPL 3.0+" : "Based on PPSSPP - Free Software under GPL 3.0+", bounds.x2() - 16.0f, bounds.y2() - 12.0f, colorAlpha(0xFFDAC68C, lines), ALIGN_RIGHT | ALIGN_BOTTOM);
 	dc.SetFontStyle(dc.GetTheme().uiFont);
-	dc.DrawText(ROLLBACK_APP_VERSION, bounds.centerX(), startY + 70, textColor, ALIGN_CENTER);
-	// PPSSPP is GPL 2.0+: a modified version that shows a start-up notice must
-	// keep a license notice (GPLv2 section 2c). One small line.
-	(void)temp;
-	dc.DrawText("Based on PPSSPP - Free Software under GPL 2.0+", bounds.centerX(), startY + 110, textColor, ALIGN_CENTER);
-	// What this build is, same font and size as the lines above.
-	dc.DrawText(ROLLBACK_TAGLINE, bounds.centerX(), startY + 150, textColor, ALIGN_CENTER);
-
-#if !PPSSPP_PLATFORM(UWP) || defined(_DEBUG)
-	// Draw the graphics API, except on UWP where it's always D3D11
-	std::string apiName(gr->T(screenManager()->getDrawContext()->GetInfoString(InfoField::APINAME)));
-#ifdef _DEBUG
-	apiName += ", debug build ";
-	// Add some emoji for testing.
-	apiName += CodepointToUTF8(0x1F41B) + CodepointToUTF8(0x1F41C) + CodepointToUTF8(0x1F914);
-#endif
-	dc.DrawText(apiName, bounds.centerX(), startY + 210, textColor, ALIGN_CENTER);
-#endif
-
 	dc.Flush();
 }
 
@@ -576,19 +630,7 @@ void CreditsScreen::CreateDialogViews(UI::ViewGroup *parent) {
 		right->Add(new Spacer(0.0f, new LinearLayoutParams(1.0f)));
 	}
 
-	int rightYOffset = 0;
-	if (!System_GetPropertyBool(SYSPROP_APP_GOLD)) {
-		ScreenManager *sm = screenManager();
-		Choice *gold = new Choice(mm->T("Buy PPSSPP Gold"));
-		gold->SetIconRight(ImageID("I_ICON_GOLD"), 0.5f);
-		gold->SetImageScale(0.6f);  // for the left-icon in case of vertical.
-		gold->SetShine(true);
-
-		left->Add(gold)->OnClick.Add([sm](UI::EventParams) {
-			LaunchBuyGold(sm);
-		});
-		rightYOffset = 74;
-	}
+	// No "Buy PPSSPP Gold" here: it does not pay for this app.
 	left->Add(new Choice(cr->T("PPSSPP Forums"), ImageID("I_LINK_OUT")))->OnClick.Add([](UI::EventParams &e) {
 		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://forums.ppsspp.org");
 	});

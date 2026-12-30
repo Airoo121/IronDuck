@@ -13,8 +13,10 @@
 // If not, see http://www.gnu.org/licenses/
 
 #include "ppsspp_config.h"
+#include "Core/RollbackLogs.h"
 #include "Core/RollbackMetrics.h"
 #include "Core/RollbackRestoreSkip.h"
+#include "Core/Tekken6Watch.h"
 #include "Core/Tekken6RollbackSession.h"
 
 #include <algorithm>
@@ -120,6 +122,10 @@ static uint64_t delayCapabilityPeer = 0;
 static int delayCapabilityMax = 0;
 static double delayCapabilityAt = -1e9;
 NetcodeStatus GetNetcodeStatus() { return netcodeStatus.load(std::memory_order_relaxed); }
+bool InRollbackFight() {
+	const NetcodeStatus status = GetNetcodeStatus();
+	return status == NetcodeStatus::RollbackActive || status == NetcodeStatus::RoundTransition;
+}
 static std::atomic<double> opponentWaitAt{-1.0};
 bool WaitingForOpponent() {
 	// A wait yields to the host at least once a frame. Stops often come in groups with a few
@@ -184,13 +190,16 @@ static void SetRollbackMatchState(bool inMatch) {
 		System_SetRollbackWifiLock(inMatch);
 #endif
 		RollbackFastCores::SetMatch(inMatch);
+		if (!inMatch) RollbackLogs::TidyInBackground();
 	}
 }
 void UpdateRollbackMatchState() {
-	const NetcodeStatus status = GetNetcodeStatus();
-	const bool inMatch = g_Config.bEnableTekken6Rollback &&
-		(status == NetcodeStatus::RollbackActive || status == NetcodeStatus::RoundTransition);
+	const bool inMatch = g_Config.bEnableTekken6Rollback && InRollbackFight();
 	if (inMatch || rollbackMatchStateHeld) SetRollbackMatchState(inMatch);
+	if (!CoreExperimentReplaying() && UdpP2P::Global().IsActive()) {  // host work only, the game sees nothing of it
+		if (g_Config.iRollbackTransport == 0) UdpP2P::Global().PollIdle();
+		else UdpP2P::Global().Stop();
+	}
 }
 
 // Device and build identity for every match report, so reports from different
@@ -237,7 +246,7 @@ static void WriteReportDeviceInfo(json::JsonWriter &j) {
 	j.writeInt("vfpuMultiDotNeon", vfpu_multi_dot_neon_status());
 	j.writeBool("determinismSettingsLocked", LocksDeterminismSettings());
 	j.writeBool("matchSettingsHeld", rollbackMatchStateHeld);
-	// Enhanced Features switches at boot: 1 lobby, 2 selector, 4 stages, 8 rank; -1 = mods not applied.
+	// Enhanced Features switches at boot: 1 lobby, 2 selector, 4 stages, 8 rank, 16 Quick Match; -1 = mods not applied.
 	j.writeInt("enhancedFeatures", (Tekken6Mods::ActiveFeatures() & 0x80000000u) ? (int)(Tekken6Mods::ActiveFeatures() & Tekken6Mods::FEATURE_ALL) : -1);
 	// When in the emulated frame this device's game sends its input (ms after the
 	// frame started). A slow device sends later, so its opponent sees deeper rollbacks.
@@ -848,6 +857,10 @@ private:
 			delayFrames >= 1 && delayFrames <= GGPORollback::MAX_RELAY_DELAY_FRAMES ? &delay : nullptr, automatic_ ? &localLedger_ : nullptr);
 		if (staged && shadowTransaction_.localKept) ++localRecordsKept_;
 		if (staged && continuous_) simulationTicket_ = true;
+		if (staged && continuous_ && automatic_ && Tekken6Watch::Recording()) {  // for the others in the lobby
+			const u32 at = shadowArena_ + 112 + cut.slots[0].sequence % 300 * 76;
+			Tekken6Watch::NoteStaged(cut.slots[0].sequence, Memory::GetPointerUnchecked(at), Memory::GetPointerUnchecked(at + 300 * 76));
+		}
 		return staged;
 	}
 	struct State {
@@ -1195,6 +1208,38 @@ private:
 			!words(OFFLINE_RESET_CALLER, std::array<u32, 1>{0x8E629D70})) return false;
 		sha256_finish(&hash, out->data()); return true;
 	}
+	// The opponent can only know that this player has the direct connection off when it is told.
+	void SendDirectSetting(double now) {
+		if (now < directSettingSendAt_) return;
+		directSettingSendAt_ = now + (++directSettingSends_ < 6 ? 0.5 : 5.0);
+		DirectSettingMessage message;
+		message.enabled = g_Config.iRollbackTransport == 0;
+		const auto packet = message.Encode();
+		__NetAdhocSendTekkenRollbackControl(inboxToken_, packet.data(), packet.size());
+	}
+	void ReceiveDirectSetting(const OnlineInbox::ControlPacket &control) {
+		DirectSettingMessage message;
+		if (g_Config.iRollbackTransport == 0 && DirectSettingMessage::Decode(control.bytes.data(), control.size, &message))
+			UdpP2P::Global().ReceivePeerSetting(message.enabled);
+	}
+	// For the log only, the user wants nothing on the screen: once for an opponent, and again only when it is
+	// another result, or some minutes later.
+	void LogDirectState() {
+		static uint64_t loggedPeer = 0;
+		static double seenAt = 0.0;
+		static uint32_t logged = 0;
+		const double now = time_now_d();
+		const uint64_t peer = PeerKey();
+		const auto state = UdpP2P::Global().GetStats().state;
+		if (!peer) return;
+		if (peer != loggedPeer || now - seenAt > 300.0) logged = 0;
+		loggedPeer = peer;
+		seenAt = now;
+		const uint32_t bit = 1u << (int)state, direct = 1u << (int)UdpP2P::State::CONNECTED;
+		if (state == UdpP2P::State::OFF || state == UdpP2P::State::TRYING || (logged & (bit | direct))) return;
+		logged |= bit;
+		NOTICE_LOG(Log::sceNet, "Tekken6 rollback: %s", UdpP2P::StateText(state));
+	}
 	bool PumpRelayStartup() {
 		if (!relayStartup_ || !inboxToken_ || Replaying()) return true;
 		const u64 nowMs = (u64)(time_now_d() * 1000.0);
@@ -1241,6 +1286,7 @@ private:
 					UdpP2P::Global().ReceivePeerOffer(udpOffer);
 					NoteStatsPeerActivity();
 				}
+				ReceiveDirectSetting(control);
 			} else if (control.size == PaceReport::BYTES) {
 				NoteDepthReport(control.bytes.data(), control.size);
 				PaceReport report;
@@ -1334,9 +1380,11 @@ private:
 				if (UdpP2P::Global().BuildLocalOffer(&udpOffer) && udpOffer.Encode(&udpPacket))
 					__NetAdhocSendTekkenRollbackControl(inboxToken_, udpPacket.data(), udpPacket.size());
 			}
+			LogDirectState();
 		} else if (UdpP2P::Global().IsActive()) {
 			UdpP2P::Global().Stop();
 		}
+		SendDirectSetting(now);
 		if (statsSession_ && !Replaying()) {
 			const auto tr = (g_Config.iRollbackTransport == 0 && UdpP2P::Global().IsConnected()) ? RollbackMetrics::Transport::UDP :
 				__NetAdhocTekkenRelayOverEnet() ? RollbackMetrics::Transport::UDP_RELAY : RollbackMetrics::Transport::TCP;
@@ -1508,6 +1556,7 @@ private:
 					}
 					if (preNow >= preProbeSendAt_) {
 						preProbeSendAt_ = preNow + 0.15;
+						SendDirectSetting(preNow);
 						if (g_Config.iRollbackTransport == 0) {
 							UdpEndpointOffer udpOffer;
 							UdpEndpointOffer::Packet udpPacket;
@@ -1581,6 +1630,7 @@ private:
 							UdpEndpointOffer udpOffer;
 							if (g_Config.iRollbackTransport == 0 && UdpEndpointOffer::Decode(control.bytes.data(), control.size, &udpOffer))
 								UdpP2P::Global().ReceivePeerOffer(udpOffer);
+							ReceiveDirectSetting(control);
 						} else if (control.size == GGPORollback::RelayStartOffer::BYTES) {
 							preProbeOffer_ = control;
 							preProbeOfferValid_ = true;
@@ -3119,7 +3169,16 @@ private:
 				NOTICE_LOG(Log::sceNet, "Tekken6 rollback: opponent silent %.0fs at sequence %u, handing the match to the game",
 					Tekken6Rollback::OpponentGoneWatchdog::GoneSeconds, cut.slots[0].sequence);
 				++opponentGoneHandoffs_;
-				return Fail(OPPONENT_GONE_ERROR);
+				const auto gone = continuousPeer_;
+				const bool handed = Fail(OPPONENT_GONE_ERROR);
+				// Tekken ends the match when the opponent is not in the group any more. For one whose game is
+				// stuck the server says so only after 15 more seconds. Any packet from him makes him a member again.
+				if (gone != OnlineInbox::MAC{}) {
+					std::lock_guard<std::recursive_mutex> lock(peerlock);
+					SceNetEtherAddr mac; memcpy(&mac, gone.data(), sizeof(mac));
+					if (auto *peer = findFriend(&mac)) peer->last_recv = 0;
+				}
+				return handed;
 			}
 		}
 		if (!oneFrameRequested_ || Replaying() || framePending_ || simulationTicket_ ||
@@ -3425,6 +3484,9 @@ private:
 		}
 		auto history = SaveState::GetPdpRollbackTimelineStats(timeline_);
 		if (history.replaying && ggpo_->GetStats().frame == continuousHeadFrame_) {
+			// All network effects are replayed and only the last controller sample is due in a moment: this is the head.
+			if (!verifyContinuousCorrections_ && !history.failed && history.effectPosition == effects_ && history.controllerPosition + 1 == history.controllerEnd &&
+				SaveState::FinishPdpRollbackControllerTailEarly(timeline_, first_ + continuousHeadFrame_, localSlot_)) ++earlyReplayHeads_;
 			if (!HistoryCaughtUp()) {
 				if (automatic_ && oneFrameRequested_ && !SaveState::ArmPdpRollbackControllerTailAtInputCut(timeline_, first_ + continuousHeadFrame_, localSlot_, &error_))
 					return Fail("Continuous correction could not arm its bounded controller head: " + error_);
@@ -3575,6 +3637,7 @@ private:
 		}
 		if (correction != GGPORollback::PrepareResult::Idle) return Fail("Continuous correction failed: " + ggpo_->Error() + " " + error_);
 		ggpoStats_ = ggpo_->GetStats();
+		if (automatic_) Tekken6Watch::NoteConfirmed(first_ + (u32)(ggpoStats_.confirmedFrame + 1));  // all corrections are done here
 		if (roundDrainSequence_) return HoldRoundDrainProbe(cut);
 		if (automatic_ && RoundDrainEnabled() &&
 			!history.replaying && !roundTransitions_.empty() && roundTransitions_.back()[3] == 5 &&
@@ -4030,9 +4093,10 @@ private:
 		RemoveBreakpoint();
 		done_ = true; phase_ = "match-ended";
 		WriteReport();
-		// A PDP effect failure pauses the CPU outside the cut; release that stop.
+		// A PDP effect failure pauses the CPU; release that stop. Also inside the cut (2026-12-29: the
+		// failed correction of a fight): nobody else does, and the game stood still for good.
 		if (Core_IsStepping()) {
-			if (Core_BreakReason() == BreakReason::HLEDebugBreak && !Core_IsExecutionBoundary()) Core_Resume();
+			if (coreState == CORE_STEPPING_CPU && Core_BreakReason() == BreakReason::HLEDebugBreak) Core_Resume();
 			else Resume();
 		}
 		return true;
@@ -4381,6 +4445,16 @@ private:
 		j.writeBool("udpP2pConnected", udpStats.connected);
 		j.writeBool("udpP2pDirectLan", udpStats.directLan);
 		j.writeBool("udpP2pStunResolved", udpStats.stunResolved);
+		j.writeString("udpP2pState", UdpP2P::StateText(udpStats.state));
+		j.writeString("udpP2pPeerSetting", !udpStats.peerKnown ? "unknown" : udpStats.peerEnabled ? "on" : "off");
+		j.writeUint("udpP2pConnects", udpStats.connects);
+		j.writeUint("udpP2pDrops", udpStats.drops);
+		j.writeUint("udpP2pAddressChanges", udpStats.moves);
+		j.writeUint("udpP2pStunRounds", udpStats.stunRounds);
+		j.writeBool("udpP2pStrictRouter", udpStats.strictRouter);
+		j.pushArray("udpP2pEvents");  // seconds since the round began, never an address
+		for (const auto &event : UdpP2P::Global().Events()) j.writeString(StringFromFormat("%.1f %s", event.at, event.what));
+		j.pop();
 		j.writeFloat("udpP2pInputsSent", (double)udpStats.inputsSent);
 		j.writeFloat("udpP2pInputsReceived", (double)udpStats.inputsReceived);
 		j.writeFloat("udpP2pControlsReceived", (double)udpStats.controlsReceived);
@@ -4782,6 +4856,7 @@ private:
 		j.writeFloat("controlWorkerCurrentWaitUs", (double)worker.currentUs);
 		j.writeFloat("controlWorkerReplayPings", (double)worker.replayPings);
 		j.writeFloat("controlWorkerReplayPingFailures", (double)worker.replayPingFailures);
+		j.writeInt("controlWorkerLastPingError", worker.lastPingError);
 		j.writeFloat("rollbackSuppressedPresents", (double)__DisplayRollbackSuppressedPresents());
 		j.writeFloat("rollbackDiscardedReplayFlushes", (double)__DisplayRollbackDiscardedFlushes());
 		j.writeString("adaptiveDrawColumns", "activations,thinnedFrames,level+10*escalations,holdMs");
@@ -5188,6 +5263,7 @@ private:
 		j.writeFloat("continuousRestoreTicks", (double)continuousRestoreTicks_);
 		j.pushArray("continuousTimedAdmissions"); for (u64 value : timedAdmissions_) j.writeFloat((double)value); j.pop();
 		j.writeFloat("earlyTimedAdmissions", (double)earlyTimedAdmissions_);
+		j.writeFloat("earlyReplayHeads", (double)earlyReplayHeads_);
 		j.writeString("continuousTimedAdmissionColumns", "sequence,effects,controls,expectedControls,expectedTicks,ticks,samplePosition,sampleTicks,reference");
 		j.pushArray("continuousTimedAdmissionProof");
 		for (u64 i = timedAdmissionProofCount_ > timedAdmissionProof_.size() ? timedAdmissionProofCount_ - timedAdmissionProof_.size() : 0; i < timedAdmissionProofCount_; ++i) {
@@ -5412,6 +5488,7 @@ private:
 	u32 admissionFailureSequence_ = 0, admissionFailureResult_ = 0;
 	std::array<u64, 2> admissionFailureActual_{}, continuousRestoreMarks_{};
 	std::array<u64, 2> timedAdmissions_{};
+	u64 earlyReplayHeads_ = 0;  // Replays that ended just before their last controller sample.
 	u64 earlyTimedAdmissions_ = 0;  // Replays admitted just before their last due controller sample.
 	std::array<std::array<u64, 9>, 16> timedAdmissionProof_{};
 	u64 timedAdmissionProofCount_ = 0;
@@ -5619,6 +5696,8 @@ private:
 	double peerAdvantageFrames_ = 0.0, peerAdvantageAt_ = 0.0;
 	double roundNextAlignUntil_ = 0.0;
 	double udpOfferSendAt_ = 0.0;
+	double directSettingSendAt_ = 0.0;
+	uint32_t directSettingSends_ = 0;
 	bool localPerfValid_ = false;
 	int localPerfTier_ = 0, localPerfUnstablePct_ = 0;
 	double localPerfCapFps_ = 60.0, localPerfP90WorkMs_ = 0.0;
@@ -5792,6 +5871,21 @@ static unsigned coreExperimentGeneration = 0;
 void PollCoreExperiment() {
 	if (PSP_GetBootState() != BootState::Complete || g_paramSFO.GetDiscID() != "ULUS10466" || Memory::g_MemorySize != 32 * 1024 * 1024) return;
 	const bool research = !g_Config.sTekken6RollbackCoreProbe.empty();
+	// This runs on while the CPU is stopped by an error. Then nothing may tell the opponent that this
+	// player is still there: he would wait for good instead of GoneSeconds. No fight stops the CPU this long.
+	static double stoppedAt = 0.0;
+	if (research || coreState != CORE_STEPPING_CPU) stoppedAt = 0.0;
+	else if (stoppedAt == 0.0) stoppedAt = time_now_d();
+	else if (time_now_d() - stoppedAt > 2.0) return;
+	if (Tekken6Watch::Watching()) {
+		// Nobody to roll back with: this device plays somebody else's fight. A session that waits for the
+		// next match would take what it sees there for its own start, and that match would fail.
+		if (coreExperiment || pendingRoundContinuation) {
+			coreExperiment.reset(); pendingRoundContinuation.reset(); automaticCoreSession = false;
+			netcodeStatus.store(NetcodeStatus::DelayBased, std::memory_order_relaxed);
+		}
+		return;
+	}
 	if (!coreExperiment) {
 		if (research) { if (!IsOwnedResearchServer()) return; }
 		else {
@@ -5815,38 +5909,7 @@ void PollCoreExperiment() {
 		automaticCoreSession = !research;
 		std::string report;
 		if (automaticCoreSession) {
-			const Path directory = GetSysDirectory(DIRECTORY_SYSTEM);
-			File::CreateFullPath(directory);
-			// Once per app launch, delete old match reports (keeps the newest 30, more
-			// than Report a Problem packs) on a background I/O thread.
-			static std::atomic<bool> prunedOnce{false};
-			if (!prunedOnce.exchange(true, std::memory_order_relaxed) && g_threadManager.IsInitialized()) {
-				class PruneRollbackLogsTask : public Task {
-				public:
-					explicit PruneRollbackLogsTask(Path dir) : dir_(std::move(dir)) {}
-					TaskType Type() const override { return TaskType::IO_BLOCKING; }
-					TaskPriority Priority() const override { return TaskPriority::LOW; }
-					void Run() override {
-						constexpr size_t KEEP = 30;
-						std::vector<File::FileInfo> existing;
-						if (!File::GetFilesInDir(dir_, &existing, "json")) return;
-						std::vector<File::FileInfo> autoLogs;
-						for (const auto &entry : existing) {
-							if (!entry.isDirectory && entry.name.rfind("tekken6-rollback-auto-", 0) == 0)
-								autoLogs.push_back(entry);
-						}
-						if (autoLogs.size() <= KEEP) return;
-						std::sort(autoLogs.begin(), autoLogs.end(), [](const File::FileInfo &a, const File::FileInfo &b) {
-							return a.mtime > b.mtime;
-						});
-						for (size_t i = KEEP; i < autoLogs.size(); ++i)
-							File::Delete(autoLogs[i].fullName);
-					}
-				private:
-					Path dir_;
-				};
-				g_threadManager.EnqueueTask(new PruneRollbackLogsTask(directory));
-			}
+			const Path directory = RollbackLogs::Dir();
 			report = (directory / ("tekken6-rollback-auto-" + std::to_string(ReportProcessID()) + "-" + std::to_string(generation) + ".json")).ToString();
 		} else {
 			report = g_Config.sTekken6RollbackCoreProbe + (generation == 1 ? std::string() : ".session-" + std::to_string(generation) + ".json");

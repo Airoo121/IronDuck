@@ -536,6 +536,25 @@ namespace MIPSComp {
 		fpr.ReleaseSpillLocksAndDiscardTemps();
 	}
 
+	// a * b + c. The fused instruction rounds once, x86 rounds twice: with sameMathEverywhere as x86 does.
+	void Arm64Jit::MulAdd(ARM64Reg d, ARM64Reg a, ARM64Reg b, ARM64Reg c, ARM64Reg scratch) {
+		if (!sameMathEverywhere) {
+			fp.FMADD(d, a, b, c);
+			return;
+		}
+		fp.FMUL(scratch, a, b);
+		fp.FADD(d, c, scratch);
+	}
+	// c - a * b.
+	void Arm64Jit::MulSub(ARM64Reg d, ARM64Reg a, ARM64Reg b, ARM64Reg c, ARM64Reg scratch) {
+		if (!sameMathEverywhere) {
+			fp.FMSUB(d, a, b, c);
+			return;
+		}
+		fp.FMUL(scratch, a, b);
+		fp.FSUB(d, c, scratch);
+	}
+
 	void Arm64Jit::Comp_VHdp(MIPSOpcode op) {
 		CONDITIONAL_DISABLE(VFPU_VEC);
 		if (js.HasUnknownPrefix()) {
@@ -564,7 +583,7 @@ namespace MIPSComp {
 			if (i == n - 1) {
 				fp.FADD(S0, S0, fpr.V(tregs[i]));
 			} else {
-				fp.FMADD(S0, fpr.V(sregs[i]), fpr.V(tregs[i]), S0);
+				MulAdd(S0, fpr.V(sregs[i]), fpr.V(tregs[i]), S0, S1);
 			}
 		}
 		fpr.ReleaseSpillLocksAndDiscardTemps();
@@ -645,7 +664,7 @@ namespace MIPSComp {
 		int n = GetNumVectorElements(sz);
 		for (int i = 1; i < n; i++) {
 			// sum += s[i]*t[i];
-			fp.FMADD(S0, fpr.V(sregs[i]), fpr.V(tregs[i]), S0);
+			MulAdd(S0, fpr.V(sregs[i]), fpr.V(tregs[i]), S0, S1);
 		}
 		fpr.ReleaseSpillLocksAndDiscardTemps();
 
@@ -1543,7 +1562,7 @@ namespace MIPSComp {
 			for (int k = 1; k < n; k++) {
 				if (!homogenous || k != n - 1) {
 					fpr.MapInInV(sregs[i * 4 + k], tregs[k]);
-					fp.FMADD(fpr.V(tempregs[i]), fpr.V(sregs[i * 4 + k]), fpr.V(tregs[k]), fpr.V(tempregs[i]));
+					MulAdd(fpr.V(tempregs[i]), fpr.V(sregs[i * 4 + k]), fpr.V(tregs[k]), fpr.V(tempregs[i]), S0);
 				} else {
 					fpr.MapRegV(sregs[i * 4 + k]);
 					fp.FADD(fpr.V(tempregs[i]), fpr.V(tempregs[i]), fpr.V(sregs[i * 4 + k]));
@@ -1838,30 +1857,32 @@ namespace MIPSComp {
 			fpr.MapRegV(temp3, MAP_DIRTY | MAP_NOINIT);
 			fpr.MapRegV(temp4, MAP_DIRTY | MAP_NOINIT);
 
+			MIPSReg temp5 = fpr.GetTempV();
+			fpr.MapRegV(temp5, MAP_DIRTY | MAP_NOINIT);
 			// Quaternion product  vqmul.q  untested
 			// d[0] = s[0] * t[3] + s[1] * t[2] - s[2] * t[1] + s[3] * t[0];
 			fp.FMUL(S0, fpr.V(sregs[0]), fpr.V(tregs[3]));
-			fp.FMADD(S0, fpr.V(sregs[1]), fpr.V(tregs[2]), S0);
-			fp.FMSUB(S0, fpr.V(sregs[2]), fpr.V(tregs[1]), S0);
-			fp.FMADD(S0, fpr.V(sregs[3]), fpr.V(tregs[0]), S0);
+			MulAdd(S0, fpr.V(sregs[1]), fpr.V(tregs[2]), S0, fpr.V(temp5));
+			MulSub(S0, fpr.V(sregs[2]), fpr.V(tregs[1]), S0, fpr.V(temp5));
+			MulAdd(S0, fpr.V(sregs[3]), fpr.V(tregs[0]), S0, fpr.V(temp5));
 
 			//d[1] = -s[0] * t[2] + s[1] * t[3] + s[2] * t[0] + s[3] * t[1];
 			fp.FNMUL(S1, fpr.V(sregs[0]), fpr.V(tregs[2]));
-			fp.FMADD(S1, fpr.V(sregs[1]), fpr.V(tregs[3]), S1);
-			fp.FMADD(S1, fpr.V(sregs[2]), fpr.V(tregs[0]), S1);
-			fp.FMADD(S1, fpr.V(sregs[3]), fpr.V(tregs[1]), S1);
+			MulAdd(S1, fpr.V(sregs[1]), fpr.V(tregs[3]), S1, fpr.V(temp5));
+			MulAdd(S1, fpr.V(sregs[2]), fpr.V(tregs[0]), S1, fpr.V(temp5));
+			MulAdd(S1, fpr.V(sregs[3]), fpr.V(tregs[1]), S1, fpr.V(temp5));
 
 			//d[2] = s[0] * t[1] - s[1] * t[0] + s[2] * t[3] + s[3] * t[2];
 			fp.FMUL(fpr.V(temp3), fpr.V(sregs[0]), fpr.V(tregs[1]));
-			fp.FMSUB(fpr.V(temp3), fpr.V(sregs[1]), fpr.V(tregs[0]), fpr.V(temp3));
-			fp.FMADD(fpr.V(temp3), fpr.V(sregs[2]), fpr.V(tregs[3]), fpr.V(temp3));
-			fp.FMADD(fpr.V(temp3), fpr.V(sregs[3]), fpr.V(tregs[2]), fpr.V(temp3));
+			MulSub(fpr.V(temp3), fpr.V(sregs[1]), fpr.V(tregs[0]), fpr.V(temp3), fpr.V(temp5));
+			MulAdd(fpr.V(temp3), fpr.V(sregs[2]), fpr.V(tregs[3]), fpr.V(temp3), fpr.V(temp5));
+			MulAdd(fpr.V(temp3), fpr.V(sregs[3]), fpr.V(tregs[2]), fpr.V(temp3), fpr.V(temp5));
 
 			//d[3] = -s[0] * t[0] - s[1] * t[1] - s[2] * t[2] + s[3] * t[3];
 			fp.FNMUL(fpr.V(temp4), fpr.V(sregs[0]), fpr.V(tregs[0]));
-			fp.FMSUB(fpr.V(temp4), fpr.V(sregs[1]), fpr.V(tregs[1]), fpr.V(temp4));
-			fp.FMSUB(fpr.V(temp4), fpr.V(sregs[2]), fpr.V(tregs[2]), fpr.V(temp4));
-			fp.FMADD(fpr.V(temp4), fpr.V(sregs[3]), fpr.V(tregs[3]), fpr.V(temp4));
+			MulSub(fpr.V(temp4), fpr.V(sregs[1]), fpr.V(tregs[1]), fpr.V(temp4), fpr.V(temp5));
+			MulSub(fpr.V(temp4), fpr.V(sregs[2]), fpr.V(tregs[2]), fpr.V(temp4), fpr.V(temp5));
+			MulAdd(fpr.V(temp4), fpr.V(sregs[3]), fpr.V(tregs[3]), fpr.V(temp4), fpr.V(temp5));
 
 			fpr.MapRegsAndSpillLockV(dregs, sz, MAP_NOINIT);
 			fp.FMOV(fpr.V(dregs[0]), S0);

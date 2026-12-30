@@ -70,7 +70,7 @@ void RollbackReportScreen::RunAction(Action action) {
 			System_ShowFileInFolder(result_.zip);
 			savedToDownloads_ = true;
 			System_LaunchUrl(LaunchUrlType::EMAIL_ADDRESS, std::string("mailto:") + RollbackReport::REPORT_EMAIL +
-				"?subject=RollbackPSPTekken%20problem%20report%20" + result_.fileName +
+				"?subject=IronDuck%20problem%20report%20" + result_.fileName +
 				"&body=What%20happened%3A%0A%0AWhen%20(time%2C%20round)%3A%0A%0AWi-Fi%2C%20mobile%20data%20or%20cable%3A%0A%0A"
 				"Please%20attach%20the%20.zip%20from%20the%20folder%20that%20just%20opened.");
 			break;

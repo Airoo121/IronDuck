@@ -28,7 +28,7 @@ std::array<uint8_t, 32> Sha256(const uint8_t *data, size_t size) {
 	return digest;
 }
 
-std::array<uint8_t, 32> g_bootDigest{};
+std::array<uint8_t, 32> g_bootDigest{}, g_gameIdentity{};
 uint32_t g_activeFeatures = 0;
 
 std::mutex g_noticeLock;  // set on the emu thread, taken on the UI thread
@@ -38,7 +38,7 @@ std::string g_noticeReason;
 
 // Shown to players as is, so plain words only.
 constexpr char NOT_ORIGINAL[] = "This copy of Tekken 6 isn't the original USA game. Use the original Tekken 6 USA game.";
-constexpr char DAMAGED[] = "A RollbackPSPTekken file is damaged. Reinstall the app.";
+constexpr char DAMAGED[] = "An IronDuck file is damaged. Reinstall the app.";
 
 }  // namespace
 
@@ -182,6 +182,7 @@ const char *FeatureName(uint32_t feature) {
 	case FEATURE_LOBBY: return "automatic lobby";
 	case FEATURE_LOBBY_SELECTOR: return "lobby selector";
 	case FEATURE_STAGES: return "multiplayer stages";
+	case FEATURE_QUICK_MATCH: return "Quick Match";
 	default: return "feature";
 	}
 }
@@ -280,7 +281,7 @@ bool ApplyPatch(const uint8_t *patch, size_t patchSize, const uint8_t *base, siz
 	if (!ApplyRuns(body, out->data(), out->size())) { out->clear(); return fail(DAMAGED); }
 	if (Sha256(out->data(), out->size()) != *(const std::array<uint8_t, 32> *)(patch + 48)) {
 		out->clear();
-		return fail("A RollbackPSPTekken file doesn't match this game. Reinstall the app.");
+		return fail("An IronDuck file doesn't match this game. Reinstall the app.");
 	}
 	return true;
 }
@@ -347,7 +348,7 @@ bool PatchBootExecutable(std::string_view discID, const uint8_t *elf, size_t elf
 	size_t size = 0;
 	std::unique_ptr<uint8_t[]> patch(g_VFS.ReadFile(ASSET_PATH, &size));
 	if (!patch) {
-		if (reason) *reason = "A RollbackPSPTekken file is missing. Reinstall the app.";
+		if (reason) *reason = "An IronDuck file is missing. Reinstall the app.";
 		return false;
 	}
 	std::string why;
@@ -358,6 +359,7 @@ bool PatchBootExecutable(std::string_view discID, const uint8_t *elf, size_t elf
 			return false;
 		}
 		if (active) *active = enabled & FEATURE_ALL;
+		memcpy(g_gameIdentity.data(), patch.get() + 12, g_gameIdentity.size());  // the checked SHA of the original
 		return true;
 	}
 	if (why != NOT_ORIGINAL) {
@@ -369,7 +371,8 @@ bool PatchBootExecutable(std::string_view discID, const uint8_t *elf, size_t elf
 	// Rollback pairs players by their match features. The rank overlay only reads the
 	// match and draws, and a modded ISO never gets it: it counts as a full game, as
 	// modded ISOs always have. Its own stages count as the stage feature.
-	if (active) *active = (enabled & (FEATURE_LOBBY | FEATURE_LOBBY_SELECTOR | FEATURE_STAGES)) | FEATURE_RANK | (isoFeatures & FEATURE_STAGES);
+	if (active) *active = (enabled & (FEATURE_LOBBY | FEATURE_LOBBY_SELECTOR | FEATURE_STAGES | FEATURE_QUICK_MATCH)) | FEATURE_RANK | (isoFeatures & FEATURE_STAGES);
+	g_gameIdentity = Sha256(elf, elfSize);
 	return true;
 }
 
@@ -379,6 +382,10 @@ void SetBootExecutableDigest(const uint8_t *elf, size_t size) {
 
 const std::array<uint8_t, 32> &BootExecutableDigest() {
 	return g_bootDigest;
+}
+
+const std::array<uint8_t, 32> &GameIdentity() {
+	return g_gameIdentity;
 }
 
 void SetBootNotice(bool installed, std::string_view reason) {

@@ -1,0 +1,2 @@
+Public domain: the SHA-1 code (Steve Reid), stb_rect_pack (Sean Barrett) and Igor Pavlov's LZMA code.
+No conditions, and thank you.

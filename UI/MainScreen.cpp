@@ -241,7 +241,7 @@ public:
 			return;
 		}
 
-		dc.Draw()->DrawImage(GetIconID(), bounds_.x, bounds_.y, 1.0f);
+		DrawDuck(dc, Bounds(bounds_.x, bounds_.y, iconImg->w, iconImg->h));
 
 		if (bounds_.w < iconImg->w + logoImg->w + 36) {
 			return;
@@ -295,6 +295,33 @@ public:
 	}
 
 private:
+	// Every now and then the duck winks and gives a thumbs up, as in the intro.
+	static void DrawDuck(UIContext &dc, const Bounds &icon) {
+		constexpr double FIRST = 3.0, EVERY = 9.0;
+		static const double start = time_now_d();
+		const double t = fmod(std::max(time_now_d() - start - FIRST + DUCK_WINK_BEFORE, 0.0), EVERY) - DUCK_WINK_BEFORE;
+		const bool moves = time_now_d() - start > FIRST - DUCK_WINK_BEFORE && t < DUCK_WINK_AFTER;
+		const DuckWink wink = moves ? DuckWinkAt(t) : DuckWink{};
+		dc.Draw()->DrawImageStretch(ImageID(wink.lid > 0.5f ? "I_DUCK_WINK" : "I_ICON"), icon);
+		if (!moves) return;
+		const float unit = icon.w / 72.0f;
+		const auto spark = [&](float x, float y, float size) {
+			dc.Draw()->DrawImageStretch(ImageID("I_DUCK_STAR"), Bounds::FromCenter(icon.x + x * unit, icon.y + y * unit, size * wink.spark * unit * 0.5f));
+		};
+		if (wink.spark > 0.01f) {
+			spark(15.2f, 11.4f, 14.0f);
+			spark(8.7f, 19.1f, 8.0f);
+		}
+		if (wink.hand > 0.0f) {
+			// It comes out of the lower edge of the picture.
+			dc.Flush();
+			dc.PushScissor(icon);
+			dc.Draw()->DrawImageStretch(ImageID("I_DUCK_HAND"), Bounds(icon.x, icon.y + 36.0f * unit * (1.0f - wink.hand), icon.w, icon.h));
+			dc.Flush();
+			dc.PopScissor();
+		}
+	}
+
 	ImageID GetIconID() const {
 		return System_GetPropertyBool(SYSPROP_APP_GOLD) ? ImageID("I_ICON_GOLD") : ImageID("I_ICON");
 	}
@@ -340,7 +367,7 @@ void MainScreen::CreateMainButtons(UI::LinearLayout *column, bool portrait) {
 	if (portrait) {
 		parent->Add(new Choice(ImageID("I_INFO"), new LinearLayoutParams()))->OnClick.Add(openAbout);
 	} else {
-		parent->Add(new Choice("About Tekken 6 Rollback PPSSPP"))->OnClick.Add(openAbout);
+		parent->Add(new Choice("About IronDuck"))->OnClick.Add(openAbout);
 		parent->Add(new Choice(mm->T("About PPSSPP")))->OnClick.Handle(this, &MainScreen::OnCredits);
 	}
 

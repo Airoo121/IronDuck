@@ -59,7 +59,7 @@ void RollbackUpdateScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		addText(di->T("Verifying the download..."));
 		return;
 	case InstallState::Launching:
-		addText(di->T("RollbackPSPTekken will now close to install the update, then start again."));
+		addText(di->T("IronDuck will now close to install the update, then start again."));
 		addText(di->T("Your saves, save states and settings are kept."), true);
 		return;
 	case InstallState::InstallerOpened:
@@ -103,7 +103,7 @@ void RollbackUpdateScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		break;
 	}
 	case CheckState::Available: {
-		addText(di->T("A new version of RollbackPSPTekken is available."));
+		addText(di->T("A new version of IronDuck is available."));
 		addText(current, true);
 		addText(latest, true);
 		addText(di->T("Release notes"), true);

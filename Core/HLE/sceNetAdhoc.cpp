@@ -49,6 +49,7 @@
 #include "Common/TimeUtil.h"
 #include "Common/Net/HTTPRequest.h"
 
+#include "Core/RollbackLogs.h"
 #include "Core/MIPS/MIPSCodeUtils.h"
 #include "Core/Util/PortManager.h"
 #include "Core/Config.h"
@@ -547,7 +548,6 @@ AdhocControlCheckpointStatus __NetAdhocControlCheckpointStatus() {
 static bool PdpControlQuiescent(std::string *error = nullptr) {
 	if (!netAdhocctlInited) return !friendFinderRunning.load() || PdpCheckpointError(error, "controller stopped with discovery worker running");
 	if (!AdhocControlLease::HeldOnCurrentThread()) return PdpCheckpointError(error, "controller lease is not held");
-	if (!AdhocControlLease::RetainedServerHeartbeatHealthy()) return PdpCheckpointError(error, "retained server heartbeat failed");
 	std::lock_guard<std::recursive_mutex> guard(adhocEvtMtx);
 	if (!friendFinderRunning.load()) return PdpCheckpointError(error, "discovery worker stopped");
 	if (!g_adhocServerConnected || AdhocServerLinkId() == (int)INVALID_SOCKET) return PdpCheckpointError(error, "control server disconnected");
@@ -1590,6 +1590,7 @@ bool g_serverListLoaded = false;
 int gameModeNotifyEvent = -1;
 
 #define AEMU_POSTOFFICE_PORT 27313
+uint16_t __NetAdhocRelayPort() { return AEMU_POSTOFFICE_PORT; }
 #define AEMU_POSTOFFICE_ID_BASE 2048
 #define RELAY_FAILURE_DISABLE_THRESHOLD_SEC 15
 
@@ -1626,6 +1627,10 @@ static bool ParseServerListEntriesJSON(std::string_view json) {
 	const JsonGet root = reader.root();
 
 	const JsonNode *servers = root.getArray("servers");
+	if (!servers) {  // an error message instead of a list
+		ERROR_LOG(Log::IO, "No servers in the adhoc server list JSON");
+		return false;
+	}
 
 	std::vector<AdhocServerListEntry> newList;
 
@@ -1652,6 +1657,14 @@ static bool ParseServerListEntriesJSON(std::string_view json) {
 		}
 		entry.statusXmlUrl = server.getStringOr("status_xml", "");
 		entry.statusWebUrl = server.getStringOr("status_web", "");
+		if (const JsonGet monitor = server.getDict("monitor")) {
+			const std::string_view status = monitor.getStringOr("status", "");
+			entry.status = status == "up" ? AdhocServerStatus::Up : status == "partial" ? AdhocServerStatus::Partial :
+				status == "down" ? AdhocServerStatus::Down : AdhocServerStatus::Unknown;
+			if (monitor.get("players", JSON_NUMBER)) entry.players = monitor.getInt("players");
+			if (monitor.get("uptime_24h", JSON_NUMBER)) entry.uptime24h = (float)monitor.getFloat("uptime_24h");
+			if (monitor.get("uptime_7d", JSON_NUMBER)) entry.uptime7d = (float)monitor.getFloat("uptime_7d");
+		}
 
 		if (entry.host.empty()) {
 			// Skipping invalid entry.
@@ -1682,6 +1695,35 @@ static void LoadFallbackServerList() {
 	g_serverListLoaded = true;
 }
 
+static std::string ServerListUrl() {
+	const std::string &url = g_Config.sAdhocServerListUrl;
+	return url == Config::ADHOC_SERVER_LIST_URL && !System_GetPropertyBool(SYSPROP_SUPPORTS_HTTPS) ? Config::ADHOC_SERVER_LIST_URL_STATIC : url;
+}
+
+// The new list, else the old one, else what is there already (from the cache or the app itself).
+static void DownloadServerList(const std::string &url) {
+	const bool last = url == Config::ADHOC_SERVER_LIST_URL_STATIC;
+	g_DownloadManager.StartDownload(url, Path(), http::RequestFlags::Cached15Min, nullptr, "adhoc-servers", [last](http::Request &request) {
+		if (!request.Failed()) {
+			std::string json;
+			request.buffer().TakeAll(&json);
+			if (ParseServerListEntriesJSON(json)) {
+				INFO_LOG(Log::sceNet, "Successfully downloaded the adhoc server list");
+				return;
+			}
+		}
+		ERROR_LOG(Log::sceNet, "Failed to download the adhoc server list%s", last ? "" : ", trying the one without status");
+		if (!last) return DownloadServerList(Config::ADHOC_SERVER_LIST_URL_STATIC);
+		std::unique_lock<std::mutex> guard(g_proAdhocServerListMutex);
+		const bool have = !g_proAdhocServerList.empty();
+		// Without internet nobody knows how the servers are now.
+		for (auto &entry : g_proAdhocServerList) { entry.status = AdhocServerStatus::Unknown; entry.players = -1; entry.uptime24h = entry.uptime7d = -1.0f; }
+		guard.unlock();
+		if (have) System_PostUIMessage(UIMessage::ADHOC_SERVER_LIST_CHANGED);
+		else LoadFallbackServerList();
+	});
+}
+
 void AdhocLoadServerList(AdhocLoadListMode loadMode) {
 	if (loadMode == AdhocLoadListMode::CacheOnlySync) {
 		std::lock_guard<std::mutex> guard(g_proAdhocServerListMutex);
@@ -1695,35 +1737,19 @@ void AdhocLoadServerList(AdhocLoadListMode loadMode) {
 
 	if (startsWith(g_Config.sAdhocServerListUrl, "http")) {
 		if (loadMode == AdhocLoadListMode::CacheOnlySync) {
-			std::string json;
-			if (g_DownloadManager.ReadFileFromCache(g_Config.sAdhocServerListUrl, &json)) {
-				if (ParseServerListEntriesJSON(std::string_view(json.data(), json.size()))) {
+			for (const std::string &url : { ServerListUrl(), std::string(Config::ADHOC_SERVER_LIST_URL_STATIC) }) {
+				std::string json;
+				if (g_DownloadManager.ReadFileFromCache(url, &json) && ParseServerListEntriesJSON(json)) {
 					g_serverListLoaded = true;
 					return;
 				}
 			}
-			INFO_LOG(Log::sceNet, "Failed to load cached adhoc server list %s from cache, falling back.", g_Config.sAdhocServerListUrl.c_str());
+			INFO_LOG(Log::sceNet, "No adhoc server list in the cache, taking the one of the app.");
 			LoadFallbackServerList();
 			return;
 		}
 
-		// Download the list.
-		auto dl = g_DownloadManager.StartDownload(g_Config.sAdhocServerListUrl, Path(), http::RequestFlags::Cached24H, nullptr, "adhoc-servers", [url = g_Config.sAdhocServerListUrl](http::Request &request) {
-			if (request.Failed()) {
-				ERROR_LOG(Log::sceNet, "Failed to download adhoc server list from %s, falling back.", url.c_str());
-				LoadFallbackServerList();
-				return;
-			}
-
-			INFO_LOG(Log::sceNet, "Successfully downloaded adhoc server list from %s", url.c_str());
-
-			std::string json;
-			request.buffer().TakeAll(&json);
-			if (!ParseServerListEntriesJSON(std::string_view(json.data(), json.size()))) {
-				LoadFallbackServerList();
-				return;
-			}
-		});
+		DownloadServerList(ServerListUrl());
 		g_serverListLoaded = true;
 	} else if (!g_Config.sAdhocServerListUrl.empty()) {
 		// Try to read local file.
@@ -2962,7 +2988,7 @@ static void RelayPumpLoop() {
 			j.end();
 			// Only while relay sessions exist, plus once after the last closes.
 			if (live > 0 || !wroteIdle) {
-				File::WriteStringToFile(true, j.str(), GetSysDirectory(DIRECTORY_SYSTEM) / "tekken6-relay-lobby.json");
+				File::WriteStringToFile(true, j.str(), RollbackLogs::LobbyDir() / "tekken6-relay-lobby.json");
 				wroteIdle = live == 0;
 			}
 		}
@@ -4626,6 +4652,11 @@ void __NetAdhocInit() {
 
 u32 sceNetAdhocInit() {
 	if (!netAdhocInited) {
+		if (g_Config.bEnableWlan && !IsUsableMAC(g_Config.sMACAddress)) {
+			auto n = GetI18NCategory(I18NCat::NETWORKING);
+			WARN_LOG(Log::sceNet, "The MAC address in the settings can't be used for ad hoc");
+			g_OSD.Show(OSDType::MESSAGE_WARNING, n->T("InvalidMacAddress", "Other players can't connect to this MAC address. Generate a new one in Networking settings."), 12.0f, "invalid mac warning");
+		}
 		// Library initialized
 		netAdhocInited = true;
 		ResetTekkenRoomChat();

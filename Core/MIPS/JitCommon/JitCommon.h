@@ -38,6 +38,10 @@ class PointerWrap;
 class MIPSState;
 
 namespace MIPSComp {
+	// Phones (ARM) and PCs (x86) round some vector sums differently by themselves. Two devices that play the
+	// same fight must not: with this both do them in the same steps. Off, everything is as it always was.
+	extern bool sameMathEverywhere;
+	void SetSameMathEverywhere(bool on);  // emu thread, not in a fight
 	void JitAt(MIPSState *mips);
 
 	class MIPSFrontendInterface {

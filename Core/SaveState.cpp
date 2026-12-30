@@ -1446,6 +1446,9 @@ int g_screenshotFailures;
 	bool ArmPdpRollbackControllerTailAtInputCut(const PdpRollbackTimelinePtr &timeline, uint32_t sequence, uint32_t localSlot, std::string *error) {
 		return PdpRollbackLogicalInputCut(timeline, sequence, localSlot, error) && __CtrlArmRollbackFutureSample(timeline->controls, error);
 	}
+	bool FinishPdpRollbackControllerTailEarly(const PdpRollbackTimelinePtr &timeline, uint32_t sequence, uint32_t localSlot) {
+		return PdpRollbackLogicalInputCut(timeline, sequence, localSlot, nullptr) && __CtrlFinishBeforeLastSample(timeline->controls);
+	}
 	bool FinishPdpRollbackTimelineAtInputCut(const PdpRollbackTimelinePtr &timeline, uint32_t sequence, uint32_t localSlot, std::string *error, bool requireReference) {
 		if (!PdpRollbackLogicalInputCut(timeline, sequence, localSlot, error)) return false;
 		if (!__CtrlArmRollbackFutureSample(timeline->controls, error)) return false;

@@ -757,7 +757,8 @@ public:
 		return effects == entry.effects && controls == entry.controls ? Result::Ready : Result::Wait;
 	}
 	// Changed input can move a CPU cut across one due sample without changing
-	// the scheduled event. Require that exact retained event between both cuts.
+	// the scheduled event. Require that exact retained event between both cuts. It may be
+	// due at the very tick of the original cut, which then came just before it (2026-12-27).
 	Result InspectTimed(uint32_t sequence, uint64_t effects, uint64_t controls, uint64_t ticks, const TimedSample &sample) const {
 		const auto strict = Inspect(sequence, effects, controls);
 		const auto &entry = entries_[sequence % Capacity];
@@ -770,7 +771,7 @@ public:
 				ticks < sample.nextTicks && sample.nextTicks <= entry.ticks ? Result::Ready : strict;
 		if (strict != Result::Passed) return strict;
 		return effects == entry.effects && entry.controls != UINT64_MAX && controls == entry.controls + 1 &&
-			sample.valid && sample.position == controls && entry.ticks < sample.ticks && sample.ticks <= ticks ? Result::Ready : strict;
+			sample.valid && sample.position == controls && entry.ticks <= sample.ticks && sample.ticks <= ticks ? Result::Ready : strict;
 	}
 private:
 	std::array<Mark, Capacity> entries_{};
@@ -1712,7 +1713,7 @@ private:
 // opponent that is itself waiting still sends control traffic, so it never trips.
 class OpponentGoneWatchdog {
 public:
-	static constexpr double GoneSeconds = 10.0;
+	static constexpr double GoneSeconds = 5.0;  // a broken relay connection is made new after 3 (RelaySilenceWatchdog)
 	// bytesKnown: false when the transport cannot count received bytes.
 	bool Observe(uint32_t sequence, bool bytesKnown, uint32_t bytesReceived, double now) {
 		if (!waiting_ || sequence != sequence_) {

@@ -44,6 +44,9 @@
 #include "Core/Core.h"
 #include "Core/Tekken6RollbackSession.h"
 #include "Core/Tekken6RollbackGame.h"
+#include "Core/Tekken6QuickMatch.h"
+#include "Core/Tekken6Lobby.h"
+#include "Core/Tekken6Watch.h"
 #include "Core/System.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HLE/ErrorCodes.h"
@@ -440,6 +443,9 @@ void __DisplaySetWasPaused() {
 static int FrameTimingLimit() {
 	// Retained simulation frames must catch up without another wall-clock wait.
 	if (Tekken6Rollback::CoreExperimentReplaying()) return 0;
+	// A spectator is online, but plays with nobody: from the start of the fight up to live as fast as it goes.
+	if (Tekken6Watch::CatchingUp()) return 0;
+	if (const int fps = Tekken6Watch::SlowTo()) return fps;  // and a little slower when the network has nothing new
 	if (!NetworkAllowSpeedControl()) {
 		return 60;
 	}
@@ -824,6 +830,9 @@ void __DisplayFlip(int cyclesLate) {
 	}
 	bool skipFrame;
 	Tekken6Rollback::UpdateRollbackMatchState();
+	if (!rollbackActive && !replaying) Tekken6QuickMatch::Poll();  // Never during a rollback fight.
+	if (!replaying) Tekken6Watch::Poll(rollbackActive);
+	if (!replaying) Tekken6Lobby::Flip();
 	Tekken6Rollback::SendEarlyInputs();  // Before this frame's limiter wait.
 	DoFrameTiming(throttle, &skipFrame, scaledTimestep, nextFrame, liveRollback);
 	if (!nextFrame) {

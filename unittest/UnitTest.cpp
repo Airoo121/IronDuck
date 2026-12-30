@@ -36,6 +36,10 @@
 #include "Common/Net/SocketCompat.h"
 #include "Core/GGPORollback.h"
 #include "Core/RollbackInputHistory.h"
+#include "Core/AdhocServerPing.h"
+#include "Core/HLE/proAdhoc.h"
+#include "Core/RollbackLogs.h"
+#include "Core/RollbackUdpP2P.h"
 #include "Core/Tekken6RollbackInput.h"
 #include "Core/Tekken6RollbackGame.h"
 #include "Core/Tekken6RollbackSession.h"
@@ -53,6 +57,9 @@
 #include "Core/Tekken6Chat.h"
 #include "Common/Data/Encoding/Compression.h"
 #include "Core/Tekken6Mods.h"
+#include <random>
+#include "Core/Tekken6Lobby.h"
+#include "Core/Tekken6QuickMatch.h"
 #include "Core/RollbackReport.h"
 #include <zlib.h>
 #include "Common/Crypto/sha256.h"
@@ -1296,6 +1303,962 @@ bool TestRollbackCodeArena() {
 }
 
 // Internal rollback loads may reuse compiler storage, but never stale guest code.
+// v1.0.8 player lobby: who is in it, who fights, over a small stand-in for the packet relay.
+struct LobbyNet {
+	struct Item { double at; int to; Tekken6Lobby::MAC from; Tekken6Lobby::Bytes bytes; };
+	std::vector<std::unique_ptr<Tekken6Lobby::Lobby>> players;
+	std::vector<bool> cut;
+	std::vector<Item> items;
+	double now = 0.0, delay = 0.15;
+	static Tekken6Lobby::MAC Mac(int i) { return {{2, 0, 0, 0, 0, (uint8_t)(i + 1)}}; }
+	int Add(uint32_t game = 7) {
+		const int i = (int)players.size();
+		players.push_back(std::make_unique<Tekken6Lobby::Lobby>(100 + i, Mac(i), "P" + std::to_string(i), game, 977 * (i + 1)));
+		cut.push_back(false);
+		return i;
+	}
+	void Run(double seconds) {
+		for (const double end = now + seconds; now < end; now += 0.01) {
+			for (int i = 0; i < (int)players.size(); ++i) {
+				players[i]->Step(now);
+				for (const auto &p : players[i]->TakePackets()) if (!cut[i]) items.push_back({now + delay, p.to[5] - 1, Mac(i), p.bytes});
+			}
+			std::vector<Item> later;
+			for (const auto &item : items) {
+				if (item.at > now) later.push_back(item);
+				else if (item.to >= 0 && item.to < (int)players.size() && !cut[item.to]) players[item.to]->Receive(item.from, item.bytes.data(), item.bytes.size(), now);
+			}
+			items.swap(later);
+		}
+	}
+	bool Join(int i, int door) {
+		players[i]->ForgetList(); players[i]->Ask(Mac(door)); Run(0.5);
+		if (players[i]->List().empty()) return false;
+		players[i]->Join(players[i]->List()[0], now); Run(1.0);
+		return players[i]->GetStatus() == Tekken6Lobby::Lobby::Status::INSIDE;
+	}
+	void Ready(int i, uint8_t side = 0) { Tekken6QuickMatch::Choice c; c.side = side; c.character = (uint8_t)i; players[i]->SetSelf(c, Tekken6Lobby::Place::LOBBY); players[i]->SetReady(true); }
+	const Tekken6Lobby::State &Get(int i) const { return players[i]->Get(); }
+	std::string Order(int i) const { std::string o; for (const auto &m : Get(i).members) o += (char)('0' + m.id - 100); return o; }  // the queue
+	// Both choose side (their number is even: right) and character, the one who accepted last the map.
+	void Pick(int from, uint8_t map = 5) {
+		const auto s = Get(from);
+		for (uint32_t id : { s.player1, s.player2 }) players[id - 100]->Pick(s.fight, Tekken6QuickMatch::Choice{(uint8_t)(id % 2 == 0), (uint8_t)(id - 100), 0});
+		if (s.picker >= 100) players[s.picker - 100]->PickMap(s.fight, map);
+		Run(1);
+	}
+	void Fight(int winner) {  // both go, fight and come back
+		const auto s = Get(0).members.empty() ? Get(1) : Get(0);
+		for (uint32_t id : { s.player1, s.player2 }) players[id - 100]->SetSelf(Tekken6QuickMatch::Choice{(uint8_t)(id == s.player2), 1, 0}, Tekken6Lobby::Place::FIGHTING);
+		Run(5);
+		for (uint32_t id : { s.player1, s.player2 }) { players[id - 100]->SetSelf(Tekken6QuickMatch::Choice{(uint8_t)(id == s.player2), 1, 0}, Tekken6Lobby::Place::LOBBY); players[id - 100]->Done(s.fight, (uint8_t)winner); }
+	}
+};
+
+bool TestTekken6Lobby() {
+	using namespace Tekken6Lobby;
+	using Status = Lobby::Status;
+	LobbyNet n;
+	for (int i = 0; i < 5; ++i) n.Add();
+	const int other = n.Add(8);
+	n.players[0]->Create("MY LOBBY", Rules{}, n.now);
+	EXPECT_TRUE(n.Join(1, 0));
+	EXPECT_TRUE(n.Join(2, 1));  // the door is not the host
+	EXPECT_TRUE(n.Get(2).name == "MY LOBBY" && n.Get(2).members.size() == 3 && n.Get(0).members.size() == 3);
+	EXPECT_FALSE(n.Join(other, 0));  // another game
+	EXPECT_TRUE(n.players[other]->GetStatus() == Status::OTHER_GAME);
+	EXPECT_TRUE(n.Join(3, 0));
+	EXPECT_FALSE(n.Join(4, 0));
+	EXPECT_TRUE(n.players[4]->GetStatus() == Status::FULL);
+	EXPECT_TRUE(n.Get(2).rules.bestOf == 3 && n.Get(2).rules.rounds == 3 && n.Get(2).rules.slots == 4);
+	// The first two have the places. Nobody is ready yet: no fight, and who waits cannot get ready.
+	n.players[2]->SetReady(true);
+	n.Run(5);
+	EXPECT_TRUE(n.Get(0).phase == Phase::WAITING && n.Order(3) == "0123" && !n.Get(3).Find(102)->Ready());
+	n.Ready(0, 1);
+	n.Run(2);
+	EXPECT_TRUE(n.Get(3).phase == Phase::WAITING && n.Get(3).Find(100)->Ready() && n.Get(3).seatIn > 10 && n.Get(3).seatIn <= 15);
+	n.Ready(1, 0);
+	n.Run(1);
+	for (int i = 0; i < 4; ++i) EXPECT_TRUE(n.Get(i).phase == Phase::COUNTDOWN && n.Get(i).fight == 1 && n.Get(i).seatIn == 0);
+	n.Run(3);
+	for (int i = 0; i < 4; ++i) EXPECT_TRUE(n.Get(i).phase == Phase::PICK && n.Get(i).picker == 101);  // was ready last
+	n.players[1]->Pick(1, Tekken6QuickMatch::Choice{0, 1, 0});
+	n.players[1]->PickMap(1, 9);
+	n.Run(2);
+	EXPECT_TRUE(n.Get(2).phase == Phase::PICK);  // the other one still chooses
+	n.Pick(0, 9);
+	for (int i = 0; i < 4; ++i) EXPECT_TRUE(n.Get(i).phase == Phase::FIGHT && n.Get(i).room.size() == 8 && n.Get(i).room == n.Get(0).room && n.Get(i).map == 9);
+	EXPECT_TRUE(n.Get(3).player1 == 101 && n.Get(3).player2 == 100);  // the sides they chose
+	// The series: every battle has another number for the ones who watch.
+	const uint32_t battle1 = n.Get(3).Battle();
+	EXPECT_TRUE(n.Get(3).battle == 1 && n.Get(3).won1 == 0);
+	for (int i : { 0, 1 }) n.players[i]->SetBattle(1, 0, 1);
+	n.Run(1);
+	EXPECT_TRUE(n.Get(3).battle == 1 && n.Get(3).won2 == 1);
+	n.players[1]->SetBattle(2, 0, 1);
+	n.Run(1);
+	EXPECT_TRUE(n.Get(3).battle == 2 && n.Get(2).Battle() != battle1 && n.Get(2).won2 == 1);
+	for (int i : { 0, 1 }) n.players[i]->SetBattle(2, 0, 2);
+	n.Run(1);
+	// Player 2 of this fight (member 0) wins and stays ready; the next one goes up.
+	n.Fight(2);
+	n.Run(3);
+	EXPECT_TRUE(n.Get(1).phase == Phase::WAITING && n.Get(1).nextIn > 0 && n.Get(1).nextIn <= 3 && n.Order(1) == "0231");
+	EXPECT_TRUE(n.Get(3).overFight == 1 && n.Get(3).stays == 100 && n.Get(3).won2 == 2);
+	EXPECT_TRUE(n.Get(1).Find(100)->Ready() && !n.Get(1).Find(102)->Ready() && !n.Get(1).Find(101)->Ready());
+	n.Run(3);
+	n.players[2]->Decline();  // the one after goes up
+	n.Run(1);
+	EXPECT_TRUE(n.Order(1) == "0312" && n.Get(1).refuser == 102 && n.Get(1).refusals == 1 && n.Get(1).declined);
+	n.Ready(3, 1);
+	n.Run(5);
+	EXPECT_TRUE(n.Get(1).phase == Phase::PICK && n.Get(1).picker == 103);  // not the winner who stays
+	n.Pick(1, RANDOM_MAP);
+	EXPECT_TRUE(n.Get(1).phase == Phase::FIGHT && n.Get(1).map == RANDOM_MAP && n.Get(1).battle == 1 && n.Get(1).won2 == 0);
+	// The score and who watches, for the others.
+	n.players[3]->SetSelf(Tekken6QuickMatch::Choice{1, 1, 0}, Place::FIGHTING);
+	n.players[3]->SetScore(2);
+	n.players[1]->SetSelf(Tekken6QuickMatch::Choice{0, 1, 0}, Place::WATCHING);
+	n.Run(1);
+	EXPECT_TRUE(n.Get(2).Find(103)->score == 2 && n.Get(3).Watching() == 1);
+	// The host fights and its network is gone: another one takes over, and the fight ends.
+	n.cut[0] = true;
+	n.Run(15);
+	EXPECT_TRUE(n.Get(1).members.size() == 4 && n.Get(1).phase == Phase::FIGHT);  // a bad connection for some seconds ends nothing
+	n.Run(20);
+	EXPECT_TRUE(n.Get(1).members.size() == 3 && n.Get(1).host == n.Get(2).host && n.Get(2).host == n.Get(3).host && n.Get(1).host != 100);
+	n.players[3]->SetSelf(Tekken6QuickMatch::Choice{1, 1, 0}, Place::LOBBY);
+	n.players[3]->Done(n.Get(1).fight, 0);
+	n.players[1]->SetLate(true);  // watches from the start, long behind: nobody waits
+	n.Run(8);
+	EXPECT_TRUE(n.Get(1).phase == Phase::WAITING);
+	n.players[1]->SetLate(false);
+	n.players[1]->SetSelf(Tekken6QuickMatch::Choice{0, 1, 0}, Place::LOBBY);
+	n.Run(1);
+	// Two get ready, and one goes away while it counts down: no fight.
+	const auto seats = [&] { return std::array<uint32_t, 2>{ n.Get(1).members[0].id, n.Get(1).members[1].id }; };
+	for (uint32_t id : seats()) if (!n.Get(1).Find(id)->Ready()) n.players[id - 100]->SetReady(true);
+	n.Run(1);
+	EXPECT_TRUE(n.Get(1).phase == Phase::COUNTDOWN);
+	n.players[n.Get(1).player2 - 100]->SetSelf(Tekken6QuickMatch::Choice{1, 1, 0}, Place::WATCHING);
+	n.Run(1);
+	EXPECT_TRUE(n.Get(1).phase == Phase::WAITING);
+	// The host leaves by itself.
+	const uint32_t host = n.Get(1).host;
+	n.players[host - 100]->Leave(n.now);
+	n.Run(1);
+	const int left = host == 101 ? 2 : 1;
+	EXPECT_TRUE(n.players[left]->GetStatus() == Status::INSIDE && n.Get(left).members.size() == 2 && n.Get(left).host != host);
+	EXPECT_TRUE(n.Join(4, left));
+	EXPECT_TRUE(n.Get(4).members.size() == 3);
+	// Damaged packets do nothing.
+	std::mt19937 random(5);
+	for (int k = 0; k < 20000; ++k) {
+		Bytes b = Writer("QAJMHRBSWFD"[random() % 11], n.players[left]->ID(), 100 + random() % 6).bytes;
+		for (size_t j = random() % 80; j; --j) b.push_back((uint8_t)random());
+		if (b[5] == 'B') continue;
+		n.players[left]->Receive(n.Mac(random() % 5), b.data(), b.size(), n.now);
+	}
+	n.Run(1);
+	EXPECT_TRUE(n.players[left]->GetStatus() == Status::INSIDE);
+	return true;
+}
+
+// v1.0.8 player lobby: whose turn it is, and the passcode.
+static bool TestTekken6Turns() {
+	using namespace Tekken6Lobby;
+	using Status = Lobby::Status;
+	const auto open = [](LobbyNet &n, int count, uint8_t slots = 4) {
+		for (int i = 0; i < count; ++i) n.Add();
+		n.players[0]->Create("X", Rules{ 3, 3, 2, slots }, n.now);
+		for (int i = 1; i < count; ++i) if (!n.Join(i, 0)) return false;
+		return true;
+	};
+	// The two with the places get ready and play a whole series, won by member `winner`.
+	const auto series = [](LobbyNet &n, int winner) {
+		for (int seat = 0; seat < 2; ++seat) if (const Member m = n.Get(0).members[seat]; !m.Ready()) n.players[m.id - 100]->SetReady(true);
+		n.Run(5);
+		if (n.Get(0).phase != Phase::PICK) return false;
+		n.Pick(0);
+		n.Fight(n.Get(0).player1 == 100u + winner ? 1 : 2);
+		n.Run(6);
+		return n.Get(0).phase == Phase::WAITING;
+	};
+	{	// Winner stays on: Pinya 0, Airo 1, Jeonday 2.
+		LobbyNet n;
+		EXPECT_TRUE(open(n, 3) && n.Order(2) == "012");
+		EXPECT_TRUE(series(n, 0) && n.Order(2) == "021");  // Pinya beats Airo
+		EXPECT_TRUE(series(n, 0) && n.Order(2) == "012");  // Pinya beats Jeonday
+		EXPECT_TRUE(series(n, 1) && n.Order(2) == "120");  // Airo beats Pinya
+		EXPECT_TRUE(series(n, 1) && n.Order(2) == "102");  // Airo beats Jeonday
+	}
+	{	// Only the two of them: again, when the loser wants to. Nobody loses the place, there is no hurry.
+		LobbyNet n;
+		EXPECT_TRUE(open(n, 2) && series(n, 1) && n.Order(0) == "10");
+		n.Run(60);
+		EXPECT_TRUE(n.Get(0).phase == Phase::WAITING && n.Order(1) == "10" && n.Get(1).seatIn == 0 && n.Get(1).Find(101)->Ready());
+		n.players[0]->Decline();
+		n.Run(1);
+		EXPECT_TRUE(n.Order(1) == "10" && n.Get(1).Find(101)->Ready());
+		EXPECT_TRUE(series(n, 0) && n.Order(1) == "01" && n.Get(0).fight == 2);
+	}
+	{	// Who does not get ready loses the place to somebody who waits, and is not asked again until a button is pressed.
+		LobbyNet n;
+		EXPECT_TRUE(open(n, 4));
+		n.Ready(0, 0);
+		n.Run(13);
+		EXPECT_TRUE(n.Order(3) == "0123" && n.Get(3).seatIn && n.Get(3).seatIn <= 3);
+		n.Run(4);
+		EXPECT_TRUE(n.Order(3) == "0231" && n.Get(3).Find(101)->away && n.Get(3).refuser == 101 && !n.Get(3).declined && n.Get(3).seatIn > 10);
+		n.Run(15);
+		EXPECT_TRUE(n.Order(3) == "0312");
+		n.Run(60);  // nobody else is there: it stops
+		EXPECT_TRUE(n.Order(3) == "0312" && n.Get(3).seatIn == 0 && !n.Get(3).Find(103)->away);
+		n.players[1]->SetReady(true);  // "I am here": waits again, but is not ready
+		n.Run(1);
+		EXPECT_TRUE(!n.Get(3).Find(101)->away && !n.Get(3).Find(101)->Ready() && n.Get(3).seatIn > 10);
+		n.Run(16);
+		EXPECT_TRUE(n.Order(3) == "0123" && n.Get(3).Find(100)->Ready());
+	}
+	{	// Nobody is ready: more time, once around.
+		LobbyNet n;
+		EXPECT_TRUE(open(n, 3));
+		n.Run(20);
+		EXPECT_TRUE(n.Order(2) == "012");
+		n.Run(200);
+		EXPECT_TRUE(n.Get(2).phase == Phase::WAITING && n.Get(2).seatIn == 0);
+		const std::string order = n.Order(2);
+		n.Run(60);
+		EXPECT_TRUE(n.Order(2) == order);
+	}
+	{	// Only with the passcode; the list tells that there is one, not which.
+		LobbyNet n;
+		for (int i = 0; i < 4; ++i) n.Add();
+		n.players[0]->Create("X", Rules{}, n.now, 42);
+		EXPECT_FALSE(n.Join(1, 0));
+		EXPECT_TRUE(n.players[1]->GetStatus() == Status::WRONG_CODE && n.players[1]->List()[0].locked && n.Get(0).members.size() == 1);
+		n.players[1]->Join(n.players[1]->List()[0], n.now, 43); n.Run(1);
+		EXPECT_TRUE(n.players[1]->GetStatus() == Status::WRONG_CODE);
+		n.players[1]->Join(n.players[1]->List()[0], n.now, 42); n.Run(1);
+		EXPECT_TRUE(n.players[1]->GetStatus() == Status::INSIDE && n.Get(1).code == 42);
+		// By another member's door, and with another host, it is the same.
+		n.players[2]->Ask(n.Mac(1)); n.Run(0.5);
+		n.players[2]->Join(n.players[2]->List()[0], n.now, 1); n.Run(1);
+		EXPECT_TRUE(n.players[2]->GetStatus() == Status::WRONG_CODE);
+		n.players[0]->Leave(n.now); n.Run(1);
+		EXPECT_FALSE(n.Join(3, 1));
+		n.players[3]->Join(n.players[3]->List()[0], n.now, 42); n.Run(1);
+		EXPECT_TRUE(n.players[3]->GetStatus() == Status::INSIDE && n.Get(3).host == 101);
+	}
+	return true;
+}
+
+// v1.0.8 player lobby: the end of a series, and what can go wrong while they choose.
+// v1.0.8: an opponent who crashes or loses the connection in a fight.
+bool TestTekken6LobbyLost() {
+	using namespace Tekken6Lobby;
+	const auto fight = [](LobbyNet &n, int count, int slots) {  // everybody in one lobby, the first two fight
+		Rules rules; rules.slots = (uint8_t)slots;
+		for (int i = 0; i < count; ++i) n.Add();
+		n.players[0]->Create("LOST", rules, n.now);
+		n.Run(0.5);
+		for (int i = 1; i < count; ++i) if (!n.Join(i, 0)) return false;
+		n.Ready(0); n.Ready(1, 1); n.Run(6);
+		if (n.Get(0).phase == Phase::PICK) n.Pick(0);
+		if (n.Get(0).phase != Phase::FIGHT) return false;
+		for (int i : { 0, 1 }) n.players[i]->SetSelf(Tekken6QuickMatch::Choice{(uint8_t)i, 1, 0}, Place::FIGHTING);
+		n.Run(3);
+		return n.Get(0).members.size() == (size_t)count;
+	};
+	const auto back = [](LobbyNet &n, int i) { const uint32_t f = n.Get(i).fight; n.players[i]->SetSelf(Tekken6QuickMatch::Choice{(uint8_t)i, 1, 0}, Place::LOBBY); n.players[i]->Done(f, 0); };
+	const auto same = [](const LobbyNet &n, std::initializer_list<int> all) {  // everybody sees the same lobby with all of them
+		for (int i : all) {
+			if (n.players[i]->GetStatus() != Lobby::Status::INSIDE || n.Get(i).members.size() != all.size() || n.Get(i).host != n.Get(*all.begin()).host) return false;
+		}
+		return true;
+	};
+	for (const int gone : { 0, 1 }) {  // the host, the other one
+		const int left = 1 - gone;
+		{	// Crashed: whoever is left has the lobby, and soon.
+			LobbyNet n;
+			EXPECT_TRUE(fight(n, 2, 4));
+			n.cut[gone] = true;
+			n.Run(6);
+			EXPECT_TRUE(n.Get(left).members.size() == 2);  // the fight goes on while it can
+			back(n, left);
+			n.Run(6);
+			EXPECT_TRUE(n.Get(left).members.size() == 1 && n.players[left]->Host() && n.Get(left).phase == Phase::WAITING);
+		}
+		{	// The connection was gone, the app is there: both are in the same lobby again.
+			LobbyNet n;
+			EXPECT_TRUE(fight(n, 2, 4));
+			n.cut[gone] = true;
+			n.Run(6);
+			back(n, 0); back(n, 1);
+			n.Run(7);
+			EXPECT_TRUE(n.Get(left).members.size() == 1);
+			n.cut[gone] = false;
+			n.Run(3);
+			EXPECT_TRUE(same(n, { 0, 1 }));
+			n.Run(12);
+			EXPECT_TRUE(same(n, { 0, 1 }));
+			EXPECT_TRUE(n.Get(0).phase == Phase::WAITING);  // whoever came back says READY first
+		}
+		{	// A short one ends nothing.
+			LobbyNet n;
+			EXPECT_TRUE(fight(n, 2, 4));
+			n.cut[gone] = true;
+			n.Run(4);
+			n.cut[gone] = false;
+			n.Run(2);
+			EXPECT_TRUE(same(n, { 0, 1 }) && n.Get(0).phase == Phase::FIGHT);
+		}
+		for (const double seconds : { 8.0, 14.0, 34.0 }) {  // two others watch: they stay with the one who is there
+			LobbyNet n;
+			EXPECT_TRUE(fight(n, 4, 4));
+			n.cut[gone] = true;
+			n.Run(6);
+			back(n, 0); back(n, 1);
+			n.Run(seconds);
+			EXPECT_TRUE(same(n, { left, 2, 3 }));
+			n.cut[gone] = false;
+			n.Run(20);
+			EXPECT_TRUE(same(n, { left, 0, 1, 2, 3 }) || same(n, { 0, 1, 2, 3 }));
+		}
+	}
+	return true;
+}
+
+// Direct UDP between two players behind a router that lives in this test, on loopback, with a STUN server
+// that tells the router's present port. Real time: some seconds, all cases at once.
+struct DirectNet {
+	using P2P = Tekken6Rollback::UdpP2P;
+	struct Case {
+		bool strict = false;       // the router lets in only who was already written to, address and port
+		double changeAt = 0.0;     // then the outside port of A becomes another one
+		bool earlierMatch = false; // the port became another one between two matches
+		double deafAt = 0.0;       // from then on nothing of A reaches B
+		double cutAt = 0.0, cutFor = 0.0;  // nothing at all in both directions
+		double seconds = 4.0;
+	};
+	struct Result { bool ok = false; double first = -1.0; bool a = false, b = false; int badTicks = 0; P2P::Stats sa, sb; uint64_t lateA = 0, lateB = 0; std::vector<P2P::Event> events; };
+	static uint16_t Port(int s) { sockaddr_in a{}; socklen_t n = sizeof(a); getsockname(s, (sockaddr *)&a, &n); return a.sin_port; }
+	static int Make() {
+		const int s = (int)socket(AF_INET, SOCK_DGRAM, 0);
+		sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		bind(s, (sockaddr *)&a, sizeof(a));
+		changeBlockingMode(s, 1);
+		return s;
+	}
+	static void To(int s, uint16_t port, const char *bytes, int size) {
+		sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = port;
+		sendto(s, bytes, size, 0, (sockaddr *)&a, sizeof(a));
+	}
+	static int From(int s, char *buf, uint16_t *port) {
+		sockaddr_in f{}; socklen_t n = sizeof(f);
+		const int size = (int)recvfrom(s, buf, 1400, 0, (sockaddr *)&f, &n);
+		*port = f.sin_port;
+		return size;
+	}
+	static Result Run(const Case &how) {
+		Result out;
+		P2P A, B;
+		const int stun = Make(), outsideB = Make(), outsideA[2] = { Make(), Make() };
+		const std::vector<P2P::StunHost> hosts{ { INADDR_LOOPBACK, ntohs(Port(stun)) } };
+		A.UseStunHosts(hosts); B.UseStunHosts(hosts);
+		int now = 0;  // which outside port A has
+		uint64_t tag = 0x1122334455667700ULL + ntohs(Port(stun));
+		A.Start(tag); B.Start(tag);
+		Tekken6Rollback::UdpEndpointOffer offer;
+		A.BuildLocalOffer(&offer); const uint16_t insideA = offer.localPort;
+		B.BuildLocalOffer(&offer); const uint16_t insideB = offer.localPort;
+		std::set<uint16_t> openB;
+		double start = time_now_d(), nextOffer = 0.0, nextInput = 0.0;
+		uint32_t count = 0;
+		uint64_t halfA = 0, halfB = 0;
+		bool second = !how.earlierMatch;
+		while (true) {
+			double t = time_now_d() - start;
+			if (!second && t > 1.5) {  // the next match, with the old socket and another outside port
+				second = true; now = 1; openB.clear(); ++tag;
+				A.Start(tag); B.Start(tag);
+				start = time_now_d(); t = nextOffer = nextInput = 0.0;
+			}
+			if (t >= how.seconds) break;
+			if (how.changeAt > 0.0 && t >= how.changeAt) now = 1;
+			const bool cut = how.cutAt > 0.0 && t >= how.cutAt && t < how.cutAt + how.cutFor;
+			if (t >= nextOffer) {  // over the relay
+				nextOffer = t + 0.2;
+				for (int i = 0; i < 2; ++i) {
+					Tekken6Rollback::UdpEndpointOffer o;
+					(i ? B : A).BuildLocalOffer(&o);
+					o.localIP = 0; o.localPort = 0;
+					(i ? A : B).ReceivePeerOffer(o);
+				}
+			}
+			if (t >= nextInput) {
+				nextInput = t + 1.0 / 30;
+				uint8_t d[40]{}; ++count; memcpy(d, &count, 4);
+				A.MirrorInput(d, 40); d[39] = 1; B.MirrorInput(d, 40);
+			}
+			char buf[1400]; int n; uint16_t from;
+			while ((n = From(stun, buf, &from)) > 0) {
+				if (n != 20 || cut) continue;
+				const uint16_t port = ntohs(Port(from == insideA ? outsideA[now] : outsideB)) ^ 0x2112;
+				const uint32_t ip = INADDR_LOOPBACK ^ 0x2112A442u;
+				uint8_t r[32]{ 1, 1, 0, 12 }; memcpy(r + 4, buf + 4, 16);
+				r[21] = 0x20; r[23] = 8; r[25] = 1; r[26] = port >> 8; r[27] = (uint8_t)port;
+				for (int i = 0; i < 4; ++i) r[28 + i] = uint8_t(ip >> (24 - 8 * i));
+				To(stun, from, (const char *)r, 32);
+			}
+			while ((n = From(outsideB, buf, &from)) > 0) {
+				const bool deaf = how.deafAt > 0.0 && t >= how.deafAt;
+				if (!cut && !deaf && from == insideA && (!how.strict || openB.count(Port(outsideA[now])))) To(outsideA[now], insideB, buf, n);
+			}
+			for (int i = 0; i < 2; ++i) while ((n = From(outsideA[i], buf, &from)) > 0) {
+				if (from != insideB) continue;
+				openB.insert(Port(outsideA[i]));
+				if (!cut && i == now) To(outsideB, insideA, buf, n);
+			}
+			A.Poll(); B.PollIdle();
+			P2P::InputDatagram x; while (A.PopInput(&x)) {} while (B.PopInput(&x)) {}
+			const bool a = A.IsConnected(), b = B.IsConnected();
+			if (a && b && out.first < 0.0) out.first = t;
+			if (t < how.seconds - 1.0) { halfA = A.GetStats().inputsReceived; halfB = B.GetStats().inputsReceived; }
+			sleep_ms(2, "unit-direct-udp");
+		}
+		out.a = A.IsConnected(); out.b = B.IsConnected();
+		out.sa = A.GetStats(); out.sb = B.GetStats();
+		out.lateA = out.sa.inputsReceived - halfA; out.lateB = out.sb.inputsReceived - halfB;  // of the last second
+		out.events = A.Events();
+		for (int s : { stun, outsideB, outsideA[0], outsideA[1] }) closesocket(s);
+		out.ok = true;
+		return out;
+	}
+};
+bool TestDirectUdp() {
+	using P2P = DirectNet::P2P;
+#ifdef _WIN32
+	WSADATA data{};
+	EXPECT_EQ_INT(WSAStartup(MAKEWORD(2, 2), &data), 0);
+	struct Down { ~Down() { WSACleanup(); } } down;
+#endif
+	DirectNet::Case cases[7];
+	cases[0].strict = true;                                                     // nothing changes
+	cases[1].changeAt = 1.5; cases[1].seconds = 5.0;                            // easy router, another port
+	cases[2].strict = true; cases[2].changeAt = 1.5; cases[2].seconds = 7.0;    // strict router, another port
+	cases[3].strict = true; cases[3].earlierMatch = true;                       // the port of an earlier match
+	cases[4].deafAt = 1.5; cases[4].seconds = 5.0;                              // one direction dies
+	cases[5].strict = true; cases[5].cutAt = 1.5; cases[5].cutFor = 3.0; cases[5].seconds = 7.0;  // off for a while
+	cases[6].earlierMatch = true;
+	DirectNet::Result r[7];
+	std::vector<std::thread> threads;
+	for (int i = 0; i < 7; ++i) threads.emplace_back([&, i] { r[i] = DirectNet::Run(cases[i]); });
+	for (auto &t : threads) t.join();
+	for (int i = 0; i < 7; ++i) {
+		printf("direct UDP case %d: first %.2f s, end %d %d, connects %u drops %u moves %u, inputs of the last second %d %d\n", i, r[i].first, r[i].a, r[i].b,
+			r[i].sa.connects, r[i].sa.drops, r[i].sb.moves, (int)r[i].lateA, (int)r[i].lateB);
+	}
+	for (int i : { 0, 1, 2, 3, 5, 6 }) {
+		EXPECT_TRUE(r[i].first >= 0.0 && r[i].first < 1.0);
+		EXPECT_TRUE(r[i].a && r[i].b && r[i].sa.state == P2P::State::CONNECTED);
+		EXPECT_TRUE(r[i].lateA >= 20 && r[i].lateB >= 20);  // and the inputs arrive on both sides
+	}
+	EXPECT_TRUE(r[0].sa.connects == 1 && r[0].sa.drops == 0 && r[0].sb.moves == 0);
+	EXPECT_TRUE(r[1].sb.drops == 0 && r[1].sb.moves == 1);   // followed without a drop
+	EXPECT_TRUE(r[2].sa.drops >= 1 && r[2].sa.connects >= 2);
+	EXPECT_TRUE(r[5].sa.drops == 1 && r[5].sa.connects == 2);
+	EXPECT_TRUE(!r[4].a && !r[4].b);                         // nobody says UDP when only one direction works
+	bool again = false;
+	for (const auto &event : r[5].events) {
+		again |= !strcmp(event.what, "connected again");
+		for (const char *p = event.what; *p; ++p) EXPECT_FALSE(*p >= '0' && *p <= '9');  // no addresses
+	}
+	EXPECT_TRUE(again);
+
+	// Another match, or a stranger: never an address that does not know the number of this match.
+	{
+		P2P a; const int stun = DirectNet::Make(), other = DirectNet::Make();
+		a.UseStunHosts({ { INADDR_LOOPBACK, ntohs(DirectNet::Port(stun)) } });
+		a.Start(77);
+		Tekken6Rollback::UdpEndpointOffer mine; a.BuildLocalOffer(&mine);
+		uint8_t hello[16]{ 'T', '6', 'U', 'H', 2 }; hello[8] = 78;
+		for (int i = 0; i < 20; ++i) { DirectNet::To(other, mine.localPort, (const char *)hello, 16); a.Poll(); sleep_ms(2, "unit"); }
+		EXPECT_FALSE(a.IsConnected());
+		// v1.0.7.1: answers without a number, and says nothing about its setting.
+		EXPECT_TRUE(a.GetStats().state == P2P::State::TRYING && !a.GetStats().peerKnown);
+		Tekken6Rollback::UdpEndpointOffer old; old.sessionTag = 77; old.publicIP = htonl(INADDR_LOOPBACK); old.publicPort = DirectNet::Port(other);
+		a.ReceivePeerOffer(old);
+		hello[8] = 77;
+		for (int i = 0; i < 60; ++i) {
+			char buf[1400]; int n; uint16_t from;
+			a.Poll();
+			while ((n = DirectNet::From(other, buf, &from)) > 0) if (n >= 16 && buf[3] == 'H' && buf[4] == 1) DirectNet::To(other, from, (const char *)hello, 16);
+			sleep_ms(2, "unit");
+		}
+		EXPECT_TRUE(a.IsConnected() && a.GetStats().peerEnabled);
+		// The other player has it off: told only when it is known.
+		a.Start(79);
+		EXPECT_FALSE(a.IsConnected());
+		a.ReceivePeerSetting(false);
+		EXPECT_TRUE(a.GetStats().state == P2P::State::PEER_OFF);
+		closesocket(stun); closesocket(other);
+	}
+	Tekken6Rollback::DirectSettingMessage message, back;
+	message.enabled = true;
+	const auto packet = message.Encode();
+	Tekken6Rollback::UdpEndpointOffer offer;
+	EXPECT_TRUE(Tekken6Rollback::DirectSettingMessage::Decode(packet.data(), packet.size(), &back) && back.enabled);
+	EXPECT_FALSE(Tekken6Rollback::UdpEndpointOffer::Decode(packet.data(), packet.size(), &offer));  // as older builds see it
+	return true;
+}
+
+// v1.0.8: our logs go to PSP/SYSTEM/ROLLBACK_LOGS, and nothing else is touched.
+bool TestRollbackLogs() {
+	using namespace RollbackLogs;
+	const Path root = File::GetExeDirectory() / "unit-rollback-logs", system = root / "SYSTEM", logs = system / "ROLLBACK_LOGS", lobby = logs / "LOBBY";
+	File::DeleteDirRecursively(system);
+	EXPECT_TRUE(File::CreateFullPath(system / "CACHE"));
+	const auto write = [](const Path &path, const std::string &text) { return File::WriteStringToFile(false, text, path); };
+	const auto read = [](const Path &path) { std::string text; File::ReadBinaryFileToString(path, &text); return text; };
+	const char *others[] = { "ppsspp.ini", "controls.ini", "ULUS10466_ppsspp.ini", "tekken6-room-chat.json", "latency-mine.json", "my-tekken6-rollback-auto-1.json", "tekken6-rollback-auto-1.txt" };
+	for (const char *name : others) EXPECT_TRUE(write(system / name, name));
+	EXPECT_TRUE(write(system / "CACHE" / "tekken6-rollback-auto-9-9.json", "cache"));
+	for (const char *name : { "latency-stats.json", "latency-trace.json", "latency-trace-rollback.json", "tekken6-relay-lobby.json", "tekken6-lobby.txt" }) EXPECT_TRUE(write(system / name, name));
+	EXPECT_TRUE(File::CreateFullPath(logs) && write(logs / "latency-stats.json", "newer"));
+	for (int i = 0; i < 34; ++i) {
+		const std::string name = StringFromFormat("tekken6-rollback-auto-77-%d.json", i);
+		EXPECT_TRUE(write(system / name, name));
+		if (i % 10 == 0) EXPECT_TRUE(write(system / (name + ".first-stall.json"), name));
+		File::ChangeMTime(system / name, 1700000000 + 60 * i);
+		if (i % 10 == 0) File::ChangeMTime(system / (name + ".first-stall.json"), 1700000000 + 60 * i);
+	}
+	// A match has begun: nothing happens, and the next time everything does.
+	const Result none = Tidy(system, [] { return true; });
+	EXPECT_TRUE(none.moved == 0 && none.deleted == 0 && File::Exists(system / "latency-trace.json"));
+	const Result all = Tidy(system, [] { return false; });
+	EXPECT_EQ_INT(all.moved, 34 + 4 + 5);
+	EXPECT_EQ_INT(all.left, 0);
+	EXPECT_EQ_INT(all.deleted, 5);  // the four oldest matches, one with its first stop
+	for (const char *name : others) EXPECT_TRUE(read(system / name) == name);
+	EXPECT_TRUE(read(system / "CACHE" / "tekken6-rollback-auto-9-9.json") == "cache");
+	EXPECT_TRUE(read(logs / "latency-stats.json") == "newer" && read(logs / "latency-stats-old.json") == "latency-stats.json");
+	EXPECT_TRUE(read(lobby / "tekken6-lobby.txt") == "tekken6-lobby.txt" && read(lobby / "tekken6-relay-lobby.json") == "tekken6-relay-lobby.json");
+	EXPECT_FALSE(File::Exists(logs / "tekken6-rollback-auto-77-3.json") || File::Exists(logs / "tekken6-rollback-auto-77-0.json.first-stall.json"));
+	EXPECT_TRUE(read(logs / "tekken6-rollback-auto-77-4.json") == "tekken6-rollback-auto-77-4.json" && File::Exists(logs / "tekken6-rollback-auto-77-33.json"));
+	std::vector<File::FileInfo> left;
+	File::GetFilesInDir(system, &left);
+	for (const auto &file : left) EXPECT_TRUE(file.isDirectory || KindOf(file.name) == Kind::NOT_OURS);
+	const Result again = Tidy(system, [] { return false; });
+	EXPECT_TRUE(again.moved == 0 && again.left == 0 && again.deleted == 0);
+	// The names that Android makes, and the file of an old version.
+	for (const char *name : { "latency-trace.json (1)", "tekken6-rollback-auto-5-1.json (12)", "rollback-device-speed.txt", "tekken6-lobby.txt (2)" }) EXPECT_TRUE(write(system / name, name));
+	for (const char *name : { "ppsspp.ini (1)", "latency-trace.json ()", "latency-trace.json (a)", "latency-trace.json (1", " (1)", "" }) EXPECT_TRUE(KindOf(name) == Kind::NOT_OURS);
+	EXPECT_EQ_INT(Tidy(system, [] { return false; }).moved, 4);
+	EXPECT_TRUE(read(logs / "latency-trace.json (1)") == "latency-trace.json (1)" && read(logs / "rollback-device-speed.txt") == "rollback-device-speed.txt" && read(lobby / "tekken6-lobby.txt (2)") == "tekken6-lobby.txt (2)");
+	File::DeleteDirRecursively(root);
+	return true;
+}
+
+// v1.0.8: the player's ping to the servers, and MAC addresses that cannot be used.
+bool TestServerListHelpers() {
+	for (const char *good : { "00:1d:0d:12:34:56", "fe:1D:0d:12:34:56", "02:11:22:33:44:01" }) EXPECT_TRUE(IsUsableMAC(good));
+	for (const char *bad : { "", "01:1d:0d:12:34:56", "ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00", "00:1d:0d:12:34", "00:1d:0d:12:34:5g", "00-1d-0d-12-34-56", "001d0d123456", "00:1d:0d:12:34:567" }) EXPECT_FALSE(IsUsableMAC(bad));
+	EXPECT_TRUE(IsUsableMAC(CreateRandMAC()));
+#ifdef _WIN32
+	WSADATA data{};
+	EXPECT_EQ_INT(WSAStartup(MAKEWORD(2, 2), &data), 0);
+	struct Down { ~Down() { WSACleanup(); } } down;
+#endif
+	using Ping = AdhocServerPinger;
+	const int listener = (int)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	EXPECT_EQ_INT(bind(listener, (sockaddr *)&a, sizeof(a)), 0);
+	socklen_t size = sizeof(a);
+	getsockname(listener, (sockaddr *)&a, &size);
+	EXPECT_EQ_INT(listen(listener, 8), 0);
+	std::atomic<bool> quit{false};
+	const auto online = Ping::Measure({ "127.0.0.1", ntohs(a.sin_port), true }, quit);
+	EXPECT_TRUE(online.state == Ping::Result::State::ANSWERED && online.ms >= 1 && online.ms < 200 && !online.udp);  // nobody there on UDP
+	EXPECT_TRUE(Ping::Text(online) == StringFromFormat("%d ms", online.ms));
+	closesocket(listener);
+	const auto offline = Ping::Measure({ "127.0.0.1", ntohs(a.sin_port), true }, quit);
+	EXPECT_TRUE(offline.state == Ping::Result::State::NO_ANSWER && Ping::Text(offline) == "-");
+	EXPECT_TRUE(Ping::Text(Ping::Measure({ "no-such-server.invalid", 27313, true }, quit)) == "-");
+	EXPECT_TRUE(Ping::Text(Ping::Get("never asked")).empty());
+	// Closing the list does not wait, also when a server does not answer (an address for documents only).
+	{
+		Ping ping;
+		ping.Start({ { "192.0.2.1", 27313, true } }, [] { return false; });
+		sleep_ms(100, "unit");
+		const double start = time_now_d();
+		ping.Stop();
+		EXPECT_TRUE(time_now_d() - start < 0.05);
+	}
+	sleep_ms(200, "unit");
+	EXPECT_TRUE(Ping::Text(Ping::Get("192.0.2.1")).empty());
+	// No real MAC address in a log: a short code that is the same every time.
+	SceNetEtherAddr one{ { 0x02, 0x11, 0x22, 0x33, 0x44, 0x01 } }, two{ { 0x02, 0x11, 0x22, 0x33, 0x44, 0x02 } };
+	EXPECT_EQ_INT((int)mac2str(&one).size(), 17);
+	EXPECT_TRUE(mac2str(&one).find("02:11") == std::string::npos && mac2str(&one).find("44:01") == std::string::npos);
+	EXPECT_TRUE(mac2str(&one) == mac2str(&one) && mac2str(&one) != mac2str(&two));
+	return true;
+}
+
+bool TestTekken6Series() {
+	using namespace Tekken6Lobby;
+	EXPECT_TRUE(TestTekken6Turns());
+	EXPECT_TRUE(!SeriesOver(3, 1, 0) && !SeriesOver(3, 1, 1) && SeriesOver(3, 2, 0) && SeriesOver(3, 1, 2));
+	EXPECT_TRUE(SeriesOver(1, 1, 0) && !SeriesOver(1, 0, 0) && !SeriesOver(2, 1, 0) && SeriesOver(2, 1, 1) && SeriesOver(2, 2, 0));
+	EXPECT_TRUE(!SeriesOver(10, 5, 4) && SeriesOver(10, 6, 0) && SeriesOver(10, 5, 5) && !SeriesOver(UNLIMITED, 9, 0) && SeriesOver(UNLIMITED, 9, 1));
+	EXPECT_TRUE(SeriesWinner(2, 1, 2) == 1 && SeriesWinner(0, 3, 1) == 2 && SeriesWinner(1, 1, 2) == 2);
+	// Three players, up to the choosing.
+	const auto start = [](LobbyNet &n) {
+		for (int i = 0; i < 3; ++i) n.Add();
+		n.players[0]->Create("X", Rules{ UNLIMITED, 2, 4, 4 }, n.now);
+		if (!n.Join(1, 0) || !n.Join(2, 0)) return false;
+		n.players[1]->SetReady(true); n.Run(0.5); n.players[0]->SetReady(true);
+		n.Run(4);
+		return n.Get(2).phase == Phase::PICK && n.Get(2).picker == 100 && n.Get(2).rules.bestOf == UNLIMITED && n.Get(2).rules.rounds == 2 && n.Get(2).rules.time == 4;
+	};
+	{	// One cancels: the next one gets the place, the other one stays ready.
+		LobbyNet n;
+		EXPECT_TRUE(start(n));
+		n.players[0]->Pick(1, {});
+		n.players[1]->Answer(1, false);
+		n.Run(2);
+		EXPECT_TRUE(n.Get(2).phase == Phase::WAITING && n.Get(2).refuser == 101 && n.Get(2).declined && n.Order(2) == "021" && n.Get(2).Find(100)->Ready());
+	}
+	{	// Nobody at the map: called off, and not before the time is over.
+		LobbyNet n;
+		EXPECT_TRUE(start(n));
+		n.players[0]->Pick(1, {}); n.players[1]->Pick(1, {});
+		n.Run(PICK_SECONDS + 20);
+		EXPECT_TRUE(n.Get(2).phase == Phase::PICK);
+		n.Run(MAP_SECONDS);
+		EXPECT_TRUE(n.Get(2).phase != Phase::PICK && n.Get(2).refuser == 100 && !n.Get(2).declined);
+	}
+	{	// The app of one of them is gone while they choose.
+		LobbyNet n;
+		EXPECT_TRUE(start(n));
+		n.cut[1] = true;
+		n.Run(14);
+		EXPECT_TRUE(n.Order(2) == "02" && n.Get(2).phase == Phase::WAITING && n.Get(2).Find(100)->Ready());
+	}
+	{	// The host's app is gone while they choose: another host, no fight without the picker.
+		LobbyNet n;
+		EXPECT_TRUE(start(n));
+		n.players[1]->Pick(1, {});
+		n.cut[0] = true;
+		n.Run(25);
+		EXPECT_TRUE(n.Order(2) == "12" && n.Get(2).phase == Phase::WAITING && n.Get(1).host == n.Get(2).host && n.Get(2).Find(101)->Ready());
+	}
+	{	// One goes back to the lobby after a battle: the other one stays and stays ready.
+		LobbyNet n;
+		EXPECT_TRUE(start(n));
+		n.Pick(2);
+		EXPECT_TRUE(n.Get(2).phase == Phase::FIGHT);
+		const uint32_t leaver = n.Get(2).player1, other = n.Get(2).player2;
+		for (uint32_t id : { leaver, other }) { n.players[id - 100]->SetBattle(1, 1, 0); n.players[id - 100]->SetSelf({}, Place::FIGHTING); }
+		n.Run(2);
+		for (uint32_t id : { leaver, other }) { n.players[id - 100]->SetSelf({}, Place::LOBBY); n.players[id - 100]->Done(1, 2, id == leaver); }
+		n.Run(6);
+		EXPECT_TRUE(n.Get(2).stays == other && n.Get(2).won1 == 1 && n.Get(2).Find(other)->wins == 1 && !n.Get(2).Find(leaver)->Ready());
+		EXPECT_TRUE(n.Get(2).phase == Phase::WAITING && n.Get(2).members[0].id == other && n.Get(2).members[0].Ready() && n.Get(2).members[1].id == 102);
+		n.players[2]->SetReady(true);  // the last one chooses the map, whichever place it has
+		n.Run(5);
+		EXPECT_TRUE(n.Get(1).phase == Phase::PICK && n.Get(1).picker == 102);
+	}
+	{	// Ten players, not eleven. When the host goes, the one who is there the longest is the next, with or without a word.
+		LobbyNet n;
+		for (int i = 0; i < 11; ++i) n.Add();
+		n.players[0]->Create("TEN", Rules{ 1, 5, 0, 10 }, n.now);
+		for (int i = 1; i < 10; ++i) EXPECT_TRUE(n.Join(i, i > 5 ? 3 : 0));
+		EXPECT_FALSE(n.Join(10, 0));
+		EXPECT_TRUE(n.players[10]->GetStatus() == Lobby::Status::FULL && n.Get(9).members.size() == 10);
+		n.players[10]->ForgetList(); n.players[10]->Ask(n.Mac(4)); n.Run(0.5);
+		EXPECT_TRUE(n.players[10]->List().size() == 1 && n.players[10]->List()[0].rules.slots == 10 && n.players[10]->List()[0].members == 10);
+		n.players[1]->Decline();  // 101 goes to the end of the queue
+		n.Run(1);
+		EXPECT_TRUE(n.Get(4).members.back().id == 101 && n.Get(4).host == 100);
+		n.players[0]->Leave(n.now);
+		n.Run(1);
+		for (int i = 1; i < 10; ++i) EXPECT_TRUE(n.Get(i).host == 101 && n.Get(i).members.size() == 9 && n.Get(i).rules.rounds == 5);
+		n.cut[1] = true;
+		n.Run(12);
+		for (int i = 2; i < 10; ++i) EXPECT_TRUE(n.Get(i).host == 102 && n.Get(i).members.size() == 8);
+		EXPECT_TRUE(n.Join(10, 5));  // there is room again
+	}
+	EXPECT_TRUE(!(Rules{ 11, 3, 2, 4 }.Valid()) && !(Rules{ 3, 0, 2, 4 }.Valid()) && !(Rules{ 3, 6, 2, 4 }.Valid()) && !(Rules{ 3, 3, 5, 4 }.Valid()) && !(Rules{ 3, 3, 2, 1 }.Valid()) && !(Rules{ 3, 3, 2, 11 }.Valid()));
+	return true;
+}
+
+bool TestTekken6Watch() {
+	using namespace Tekken6Watch;
+	std::mt19937 random(9);
+	Fight fight;
+	fight.started = true;
+	for (auto &b : fight.start.room) b = (uint8_t)random();
+	for (auto &b : fight.start.block) b = (uint8_t)random();
+	for (auto &b : fight.start.own) b = (uint8_t)random();
+	{	// A frame that is played again counts as it was played last; a final one never changes.
+		RoundRecorder r;
+		uint32_t w[PLAYER_WORDS]{};
+		for (uint32_t s = 0; s < 10; ++s) for (int slot = 0; slot < 2; ++slot) { w[0] = s; r.Put(s, slot, w); }
+		r.Finish(5);
+		w[0] = 77; r.Put(7, 1, w);
+		r.Finish(100);
+		EXPECT_EQ_INT((int)r.Final(), 10);
+		EXPECT_EQ_INT((int)r.Frames()[7].words[PLAYER_WORDS], 77);
+		EXPECT_EQ_INT((int)r.Changed(), 0);
+		r.Put(7, 0, w);
+		EXPECT_EQ_INT((int)r.Changed(), 1);
+		r.Put(12, 0, w); r.Put(12, 1, w); r.Finish(100);
+		EXPECT_EQ_INT((int)r.Final(), 10);  // 10 and 11 are missing
+	}
+	// Live, 60 frames a second, over a network that loses packets and stops for two seconds.
+	Tekken6Lobby::FightSender sender;
+	Tekken6Lobby::FightReceiver receiver;
+	const Tekken6Lobby::MAC a{{2,0,0,0,0,1}}, b{{2,0,0,0,0,2}}, c{{2,0,0,0,0,3}};
+	sender.Reset(4);
+	receiver.Reset(4, 55, a, b, 0.0);
+	Fight got;
+	struct Item { double at; bool toFighter; Tekken6Lobby::Bytes bytes; };
+	std::vector<Item> items;
+	double now = 0.0, worst = 0.0;
+	size_t bytes = 0;
+	std::vector<std::pair<double, size_t>> made;
+	size_t total = 0;
+	const int lengths[] = { 1500, 400, 2000 };
+	int round = 0, frame = 0;
+	Frame f;
+	fight.rounds.emplace_back();
+	for (; now < 100.0 && !got.over; now += 1.0 / 60) {
+		if (round < 3) {
+			// The second round is played with the analog sticks, too: they were refused once, and the recording ended there.
+			for (size_t k = 0; k < f.words.size(); ++k) if ((round == 1 || !StickWord(k)) && random() % 40 == 0) f.words[k] = random();
+			f.check = random() | 1;
+			fight.rounds.back().frames.push_back(f);
+			made.push_back({ now, ++total });
+			if (++frame == lengths[round]) { fight.rounds.back().over = true; frame = 0; if (++round < 3) fight.rounds.emplace_back(); else { fight.over = true; fight.winner = 2; } }
+		}
+		std::vector<Tekken6Lobby::Packet> out, want;
+		sender.Step(fight, 1, now, &out);
+		receiver.Step(got, 3, now, &want);
+		const bool gap = now > 20.0 && now < 22.0;
+		for (auto &p : out) { bytes += p.bytes.size(); if (!gap && random() % 20) items.push_back({ now + 0.3, false, p.bytes }); }
+		for (auto &p : want) if (!gap && random() % 20) items.push_back({ now + 0.3, true, p.bytes });
+		std::vector<Item> later;
+		for (auto &i : items) {
+			if (i.at > now) { later.push_back(i); continue; }
+			Tekken6Lobby::Reader r(i.bytes.data(), i.bytes.size());
+			Tekken6Lobby::Header h;
+			EXPECT_TRUE(Tekken6Lobby::ReadHeader(&r, &h));
+			if (i.toFighter) sender.Want(c, h, &r, now); else receiver.Receive(a, h, &r, &got, now);
+		}
+		items.swap(later);
+		size_t have = 0;
+		for (const auto &r : got.rounds) have += r.frames.size();
+		if (now < 20.0 && now > 3.0 && have < made.size()) worst = std::max(worst, now - made[have].first);
+	}
+	EXPECT_TRUE(got.over && got.winner == 2);
+	EXPECT_TRUE(got.start.room == fight.start.room && got.start.block == fight.start.block && got.start.own == fight.start.own);
+	for (int k = 0; k < 3; ++k) {
+		EXPECT_EQ_INT((int)got.rounds[k].frames.size(), lengths[k]);
+		EXPECT_TRUE(got.rounds[k].over);
+		for (int s = 0; s < lengths[k]; ++s) {
+			EXPECT_TRUE(got.rounds[k].frames[s].SameButtons(fight.rounds[k].frames[s]));
+			if (s % CHECK_EVERY == 0) EXPECT_TRUE(got.rounds[k].frames[s].check == fight.rounds[k].frames[s].check);
+		}
+	}
+	printf("watching: behind by %.2f s at most, %.1f KB a second\n", worst, bytes / 1024.0 / 65.0);
+	return true;
+}
+
+// v1.0.8 Quick Match pairing, over a small stand-in for the Ad Hoc server: every line
+// reaches everybody else after both players' delays.
+struct QuickMatchNet {
+	struct Line { double at; int to; std::string name, text; };
+	std::vector<std::unique_ptr<Tekken6QuickMatch::Matcher>> players;
+	std::vector<double> delay;
+	std::vector<bool> cut;
+	std::vector<Line> lines;
+	double now = 0.0;
+	size_t longest = 0;
+
+	int Add(uint32_t id, double oneWay, uint32_t game = 7, Tekken6QuickMatch::Choice choice = {}, uint32_t seed = 0) {
+		players.push_back(std::make_unique<Tekken6QuickMatch::Matcher>(id, Tekken6QuickMatch::MAC{{2, 0, 0, 0, 0, (uint8_t)id}}, game, seed ? seed : id * 977, now, choice));
+		delay.push_back(oneWay);
+		cut.push_back(false);
+		return (int)players.size() - 1;
+	}
+	void Run(double seconds) {
+		for (const double end = now + seconds; now < end; now += 0.01) {
+			for (int i = 0; i < (int)players.size(); ++i) {
+				players[i]->Step(now);
+				for (const auto &text : players[i]->TakeLines()) {
+					longest = std::max(longest, text.size());
+					for (int k = 0; k < (int)players.size() && !cut[i]; ++k)
+						if (k != i) lines.push_back({now + delay[i] + delay[k], k, "P" + std::to_string(i), text});
+				}
+			}
+			std::vector<Line> later;
+			for (const auto &line : lines) {
+				if (line.at > now) later.push_back(line);
+				else if (!cut[line.to]) players[line.to]->Receive(line.name, line.text, now);
+			}
+			lines.swap(later);
+		}
+	}
+	Tekken6QuickMatch::State State(int i) const { return players[i]->GetState(); }
+	const Tekken6QuickMatch::Match &Match(int i) const { return players[i]->GetMatch(); }
+};
+
+bool TestTekken6QuickMatch() {
+	using State = Tekken6QuickMatch::State;
+	{	// Two players: one room, one inviter, both have to accept.
+		QuickMatchNet n;
+		const int a = n.Add(5, 0.01), b = n.Add(9, 0.01);
+		n.Run(4);
+		EXPECT_TRUE(n.State(a) == State::FOUND && n.State(b) == State::FOUND);
+		EXPECT_TRUE(n.Match(a).id == 9 && n.Match(b).id == 5 && n.Match(a).room == n.Match(b).room && n.Match(a).room.size() == 8);
+		EXPECT_TRUE(n.Match(a).asker && !n.Match(b).asker && n.Match(a).mac[5] == 9 && n.Match(a).name == "P1");
+		EXPECT_TRUE(n.Match(a).pingMs > 30 && n.Match(a).pingMs < 70);
+		n.players[a]->Accept(n.now);
+		n.Run(1);
+		EXPECT_TRUE(n.State(a) == State::ACCEPTED && n.State(b) == State::FOUND);
+		n.players[b]->Accept(n.now);
+		EXPECT_TRUE(n.State(b) == State::READY);
+		n.players[b]->Bye();  // leaving the search after both accepted is no refusal
+		n.Run(0.5);
+		EXPECT_TRUE(n.State(a) == State::READY && n.Match(a).room.size() == 8);
+		EXPECT_TRUE(n.longest <= Tekken6QuickMatch::MAX_LINE);
+	}
+	{	// Three players: exactly two are paired, never a third.
+		QuickMatchNet n;
+		for (int i = 0; i < 3; ++i) n.Add(10 + i, 0.01);
+		n.Run(6);
+		int found = 0;
+		for (int i = 0; i < 3; ++i) found += n.State(i) == State::FOUND;
+		EXPECT_EQ_INT(found, 2);
+	}
+	{	// Eight at once: everybody who is paired has exactly one partner in the same room.
+		QuickMatchNet n;
+		for (int i = 0; i < 8; ++i) n.Add(100 - i * 7, 0.005 + 0.001 * i);
+		n.Run(10);
+		int found = 0;
+		for (int i = 0; i < 8; ++i) {
+			if (n.State(i) != State::FOUND) continue;
+			++found;
+			int partners = 0;
+			for (int k = 0; k < 8; ++k)
+				partners += k != i && n.State(k) == State::FOUND && n.Match(k).room == n.Match(i).room && n.Match(k).IsP1() != n.Match(i).IsP1();
+			EXPECT_EQ_INT(partners, 1);
+		}
+		EXPECT_TRUE(found >= 6);
+	}
+	{	// 140 ms: only after the search got wider. A far server (560 ms): later, but found.
+		QuickMatchNet n;
+		const int a = n.Add(1, 0.035), b = n.Add(2, 0.035);
+		n.Run(7);
+		EXPECT_TRUE(n.State(a) == State::SEARCHING && n.players[a]->PlayersWaiting() == 1);
+		n.Run(5);
+		EXPECT_TRUE(n.State(a) == State::FOUND && n.State(b) == State::FOUND);
+		QuickMatchNet distant;
+		const int c = distant.Add(1, 0.14), d = distant.Add(2, 0.14);
+		distant.Run(15);
+		EXPECT_TRUE(distant.State(c) == State::SEARCHING);
+		distant.Run(5);
+		EXPECT_TRUE(distant.State(c) == State::FOUND && distant.State(d) == State::FOUND);
+		EXPECT_TRUE(distant.Match(c).pingMs > 540 && distant.Match(c).pingMs < 620);
+		distant.players[c]->Accept(distant.now);
+		distant.players[d]->Accept(distant.now);
+		distant.Run(2);
+		EXPECT_TRUE(distant.State(c) == State::READY && distant.State(d) == State::READY);
+	}
+	{	// Declined: both search on, and the same two do not meet for two minutes.
+		QuickMatchNet n;
+		const int a = n.Add(1, 0.01), b = n.Add(2, 0.01);
+		n.Run(4);
+		n.players[b]->Decline(n.now);
+		n.Run(1);
+		EXPECT_TRUE(n.State(a) == State::SEARCHING && n.players[a]->OpponentLeft() && !n.players[b]->OpponentLeft());
+		n.Run(60);
+		EXPECT_TRUE(n.State(a) == State::SEARCHING && n.State(b) == State::SEARCHING);
+		n.Run(62);
+		EXPECT_TRUE(n.State(a) == State::FOUND && n.State(b) == State::FOUND);
+	}
+	{	// Nobody at one device: its search ends, the other one goes on.
+		QuickMatchNet n;
+		const int a = n.Add(1, 0.01), b = n.Add(2, 0.01);
+		n.Run(3);
+		n.players[a]->Accept(n.now);
+		n.Run(12);
+		EXPECT_TRUE(n.State(b) == State::STOPPED && n.State(a) == State::SEARCHING);
+		n.Run(10);
+		EXPECT_EQ_INT(n.players[a]->PlayersWaiting(), 0);
+	}
+	{	// The opponent's connection is lost while waiting for the answer.
+		QuickMatchNet n;
+		const int a = n.Add(1, 0.01), b = n.Add(2, 0.01);
+		n.Run(3);
+		n.players[a]->Accept(n.now);
+		n.cut[b] = true;
+		n.Run(9);
+		EXPECT_TRUE(n.State(a) == State::SEARCHING && n.players[a]->OpponentLeft());
+	}
+	{	// Another game version or other match features: counted, never paired.
+		QuickMatchNet n;
+		const int a = n.Add(1, 0.01);
+		n.Add(2, 0.01, 8);
+		n.Run(10);
+		EXPECT_TRUE(n.State(a) == State::SEARCHING && n.players[a]->OtherGamePlayers() == 1 && n.players[a]->PlayersWaiting() == 0);
+	}
+	{	// Sides as in Tekken 7: everybody keeps the side they chose, whatever the opponent chose,
+		// and both devices agree who is player 1 and player 2 in the game.
+		int askerP1 = 0, same = 0;
+		for (int c = 0; c < 4; ++c) {
+			for (uint32_t draw = 0; draw < 24; ++draw) {
+				using Tekken6QuickMatch::Choice;
+				const Choice x{(uint8_t)(c & 1), 0x1B, 1}, y{(uint8_t)(c >> 1), 0x0E, 0};
+				QuickMatchNet n;
+				const int a = n.Add(5, 0.01, 7, x, 1 + draw * 7919), b = n.Add(9, 0.01, 7, y, 5 + draw);
+				n.Run(4);
+				EXPECT_TRUE(n.State(a) == State::FOUND && n.State(b) == State::FOUND);
+				const auto &ma = n.Match(a), &mb = n.Match(b);
+				EXPECT_TRUE(ma.IsP1() != mb.IsP1() && ma.askerIsP1 == mb.askerIsP1);
+				EXPECT_TRUE(ma.opponent.character == 0x0E && ma.opponent.costume == 0 && mb.opponent.character == 0x1B && mb.opponent.costume == 1);
+				// Where the own fighter is on the own screen: player 1 left, turned the other way round.
+				EXPECT_TRUE((ma.IsP1() == ma.Turned(x)) == (x.side == 1) && (mb.IsP1() == mb.Turned(y)) == (y.side == 1));
+				// Different sides: nobody is turned. The same side: exactly one of the two.
+				EXPECT_EQ_INT((int)ma.Turned(x) + (int)mb.Turned(y), x.side == y.side ? 1 : 0);
+				// Whose buttons are the other way round: the same answer on both devices.
+				EXPECT_EQ_INT(ma.TurnedFighters(x), mb.TurnedFighters(y));
+				EXPECT_EQ_INT(ma.TurnedFighters(x), (ma.IsP1() ? 1 : 2) * ma.Turned(x) + (mb.IsP1() ? 1 : 2) * mb.Turned(y));
+				if (x.side == y.side) { ++same; askerP1 += ma.askerIsP1; }
+				EXPECT_TRUE(n.longest <= Tekken6QuickMatch::MAX_LINE);
+			}
+		}
+		EXPECT_TRUE(askerP1 > same / 5 && askerP1 < same * 4 / 5);
+	}
+	{	// Chat from people and damaged lines do nothing.
+		Tekken6QuickMatch::Matcher m(1, {}, 7, 1, 0.0);
+		uint32_t r = 3;
+		auto next = [&] { r = r * 1103515245u + 12345u; return r >> 16; };
+		for (const char *text : {"", "hi there everybody!", "T6QM2", "T6QM2H00000001", "T6QM2O0000000200000001QAAAAAAA1", "T6QM1O0000000200000001QAAAAAAA"}) m.Receive("x", text, 0.0);
+		for (int i = 0; i < 100000; ++i) {
+			std::string text = "T6QM2";
+			text += "HPQOTYNBX"[next() % 9];
+			for (uint32_t k = next() % 60; k; --k) text += next() % 4 ? "0123456789ABCDEF"[next() % 16] : (char)next();
+			m.Receive("x", text, 0.0);
+		}
+		m.Step(1.0);
+		EXPECT_TRUE(m.GetState() == State::SEARCHING);
+	}
+	return true;
+}
+
 bool TestRollbackCPUState() {
 	EXPECT_FALSE(Memory::IsActive());
 	Core_ProcessCPUQueue();
@@ -5113,6 +6076,8 @@ bool TestRollbackUpdate() {
 	EXPECT_FALSE(SafePackagePath("a/./b", "", &relative));
 	EXPECT_TRUE(SafePackagePath("assets/a.ini", "", &relative));
 	EXPECT_TRUE(IsAppExecutable("RollbackPSPTekken v0.10.0.exe"));
+	EXPECT_TRUE(IsAppExecutable("IronDuck v1.0.8.exe") && !IsAppExecutable("assets/IronDuck.exe") && !IsAppExecutable("IronDuck.dll"));
+	EXPECT_TRUE(HasOldName("RollbackPSPTekken v1.0.8.exe") && !HasOldName("IronDuck v1.0.8.exe") && !HasOldName("RollbackPSPTekken-updater.exe") && !HasOldName("PPSSPPWindows64.exe"));
 	EXPECT_FALSE(IsAppExecutable("assets/RollbackPSPTekken.exe"));
 	EXPECT_FALSE(IsAppExecutable("other.exe"));
 	// User data is never written by an update.
@@ -5727,17 +6692,17 @@ bool TestOpponentGoneWatchdog() {
 	using W = Tekken6Rollback::OpponentGoneWatchdog;
 	W gone;
 	EXPECT_FALSE(gone.Observe(100, true, 500, 0.0));
-	EXPECT_FALSE(gone.Observe(100, true, 500, 9.9));
-	EXPECT_TRUE(gone.Observe(100, true, 500, 10.0));
+	EXPECT_FALSE(gone.Observe(100, true, 500, 4.9));
+	EXPECT_TRUE(gone.Observe(100, true, 500, 5.0));
 	// Bytes still arriving (opponent alive, also waiting): never gone.
 	W alive;
 	for (int i = 0; i <= 30; ++i) EXPECT_FALSE(alive.Observe(100, true, 500 + i, (double)i));
 	// The match advancing resets the wait.
 	W moving;
 	EXPECT_FALSE(moving.Observe(100, true, 500, 0.0));
-	EXPECT_FALSE(moving.Observe(101, true, 500, 9.0));
-	EXPECT_FALSE(moving.Observe(101, true, 500, 18.0));
-	EXPECT_TRUE(moving.Observe(101, true, 500, 19.0));
+	EXPECT_FALSE(moving.Observe(101, true, 500, 4.0));
+	EXPECT_FALSE(moving.Observe(101, true, 500, 8.9));
+	EXPECT_TRUE(moving.Observe(101, true, 500, 9.0));
 	// No byte counter: the frozen sequence alone decides.
 	W lan;
 	EXPECT_FALSE(lan.Observe(7, false, 0, 0.0));
@@ -5811,7 +6776,7 @@ bool TestAdhocReplayHeartbeat() {
 	const auto before = GetAdhocControlWorkerWaitStats();
 	std::atomic<bool> running{true};
 	std::thread worker;
-	bool healthy = false, acquired = false, unheldRejected = false;
+	bool acquired = false, unheldRejected = false;
 	{
 		AdhocControlLease owner;
 		EXPECT_TRUE(owner.Held() && owner.RetainServerHeartbeat());
@@ -5824,10 +6789,9 @@ bool TestAdhocReplayHeartbeat() {
 		const double deadline = time_now_d() + 3.0;
 		while (GetAdhocControlWorkerWaitStats().replayPings < before.replayPings + 2 && time_now_d() < deadline)
 			sleep_ms(5, "unit-retained-control-heartbeat");
-		healthy = AdhocControlLease::RetainedServerHeartbeatHealthy();
 	}
 	worker.join();
-	EXPECT_TRUE(healthy && acquired && unheldRejected);
+	EXPECT_TRUE(acquired && unheldRejected);
 	const auto after = GetAdhocControlWorkerWaitStats();
 	EXPECT_EQ_INT(after.replayPings - before.replayPings, 2);
 	EXPECT_EQ_INT(after.replayPingFailures, before.replayPingFailures);
@@ -5844,24 +6808,21 @@ bool TestAdhocReplayHeartbeat() {
 	EXPECT_TRUE(IsSocketReady((int)connection.client, true, false, nullptr, 100000) > 0);
 	EXPECT_EQ_INT(recv(connection.client, received, sizeof(received), 0), sizeof(incoming));
 	EXPECT_TRUE(memcmp(received, incoming, sizeof(incoming)) == 0);
-	// Socket replacement invalidates the pin; cancellation removes the waiting
-	// worker and lease destruction removes the capability before unlocking.
-	bool rejected = false, cancelled = false;
+	// A replaced socket gets no ping (the restore finds the change itself); cancellation removes the
+	// waiting worker and lease destruction removes the capability before unlocking.
+	bool cancelled = false;
 	{
 		AdhocControlLease owner;
 		EXPECT_TRUE(owner.Held() && owner.RetainServerHeartbeat());
 		metasocket.store((int)INVALID_SOCKET);
 		worker = std::thread([&] { auto lock = LockAdhocControlWorker(running); cancelled = !lock.owns_lock(); });
-		const double deadline = time_now_d() + 1.0;
-		while (AdhocControlLease::RetainedServerHeartbeatHealthy() && time_now_d() < deadline)
-			sleep_ms(1, "unit-retained-control-replaced-socket");
-		rejected = !AdhocControlLease::RetainedServerHeartbeatHealthy();
+		sleep_ms(30, "unit-retained-control-replaced-socket");
 		running.store(false); worker.join();
 		metasocket.store((int)connection.client);
 	}
-	EXPECT_TRUE(rejected && cancelled && AdhocControlLease::RetainedServerHeartbeatHealthy());
+	EXPECT_TRUE(cancelled);
 	EXPECT_EQ_INT(GetAdhocControlWorkerWaitStats().replayPings, after.replayPings);
-	EXPECT_EQ_INT(GetAdhocControlWorkerWaitStats().replayPingFailures, after.replayPingFailures + 1);
+	EXPECT_EQ_INT(GetAdhocControlWorkerWaitStats().replayPingFailures, after.replayPingFailures);
 	// Ordinary leases never send a heartbeat, even with a valid control socket.
 	running.store(true);
 	{
@@ -5872,20 +6833,17 @@ bool TestAdhocReplayHeartbeat() {
 	}
 	worker.join();
 	EXPECT_EQ_INT(GetAdhocControlWorkerWaitStats().replayPings, after.replayPings);
-	// A real socket write failure rejects the retained capability too.
+	// A ping that fails is noted and tried again, about once a second: the fight goes on without the server.
 	EXPECT_EQ_INT(shutdown(connection.client, SD_BOTH), 0);
 	{
 		AdhocControlLease owner;
 		EXPECT_TRUE(owner.Held() && owner.RetainServerHeartbeat());
 		worker = std::thread([&] { auto lock = LockAdhocControlWorker(running); });
-		const double deadline = time_now_d() + 1.0;
-		while (AdhocControlLease::RetainedServerHeartbeatHealthy() && time_now_d() < deadline)
-			sleep_ms(1, "unit-retained-control-write-failure");
-		rejected = !AdhocControlLease::RetainedServerHeartbeatHealthy();
+		sleep_ms(1400, "unit-retained-control-write-failure");
 		running.store(false); worker.join();
 	}
-	EXPECT_TRUE(rejected && AdhocControlLease::RetainedServerHeartbeatHealthy());
 	EXPECT_EQ_INT(GetAdhocControlWorkerWaitStats().replayPingFailures, after.replayPingFailures + 2);
+	EXPECT_TRUE(GetAdhocControlWorkerWaitStats().lastPingError != 0);
 	return true;
 }
 
@@ -11039,6 +11997,21 @@ bool TestRollbackEffectJournal() {
 	auto wouldBlock = [&]() noexcept { ++effects; return -11; };
 	const auto start = journal.Mark();
 	EXPECT_TRUE(journal.IsRetained(start) && !journal.IsRetained(other.Mark()));
+	{	// A replay that ends just before its last operation: that one is handed out and recorded again.
+		Journal tail;
+		int out = 0, request = 0, last = 0, live = 0;
+		auto next = [&]() noexcept { return ++live * 100; };
+		const auto root = tail.Mark();
+		for (int i = 1; i <= 3; ++i) EXPECT_TRUE(tail.Call(i, &out, next) == Status::Live);
+		EXPECT_FALSE(tail.TakeLastReplay(&request, &last));  // not in a replay
+		EXPECT_TRUE(tail.BeginReplay(root) && tail.Call(1, &out, next) == Status::Replayed);
+		EXPECT_FALSE(tail.TakeLastReplay(&request, &last));  // two are missing
+		EXPECT_TRUE(tail.Call(2, &out, next) == Status::Replayed && !tail.FinishReplay());
+		EXPECT_TRUE(tail.TakeLastReplay(&request, &last) && request == 3 && last == 300 && tail.FinishReplay());
+		EXPECT_TRUE(tail.Call(3, &out, [&]() noexcept { return last; }) == Status::Live && out == 300 && live == 3);
+		EXPECT_TRUE(tail.BeginReplay(root) && tail.Call(1, &out, next) == Status::Replayed && tail.Call(2, &out, next) == Status::Replayed &&
+			tail.Call(3, &out, next) == Status::Replayed && out == 300 && tail.FinishReplay());
+	}
 	EXPECT_TRUE(journal.Call(10, &result, receive) == Status::Live);
 	EXPECT_EQ_INT(result, 77);
 	const auto afterReceive = journal.Mark();
@@ -11329,13 +12302,19 @@ bool TestTekken6RollbackGame() {
 			uint64_t effects = 832, controls = 422, ticks = 38464703118ULL;
 			if (field == 0) bad.valid = false;
 			if (field == 1) bad.position--;
-			if (field == 2) bad.ticks = 38464686190ULL;  // Already due at the original cut.
+			if (field == 2) bad.ticks = 38464686189ULL;  // Due before the original cut.
 			if (field == 3) bad.ticks = ticks + 1;  // Not yet due during replay.
 			if (field == 4) effects++;
 			if (field == 5) effects--;
 			if (field == 6) controls++;
 			if (field == 7) ticks = 38464686189ULL;
 			EXPECT_TRUE(admissions.InspectTimed(710, effects, controls, ticks, bad) == Admission::Result::Passed);
+		}
+		{	// Due at the original cut itself: an ended test match of 2026-12-27.
+			Admission same;
+			same.Record(801, 1457, 727, 52133195730ULL);
+			EXPECT_TRUE(same.InspectTimed(801, 1457, 728, 52133195737ULL, {728, 52133195730ULL, true}) == Admission::Result::Ready);
+			EXPECT_TRUE(same.InspectTimed(801, 1457, 728, 52133195737ULL, {728, 52133195729ULL, true}) == Admission::Result::Passed);
 		}
 		admissions.Record(742, 832, 421, 38464686190ULL);  // Overwrite the same ring slot.
 		EXPECT_TRUE(admissions.InspectTimed(710, 832, 422, 38464703118ULL, sample) == Admission::Result::Missing);
@@ -16198,6 +17177,14 @@ TestItem availableTests[] = {
 	TEST_ITEM(RollbackSnapshotStore),
 	TEST_ITEM(RollbackAudioClone),
 	TEST_ITEM(RollbackInputHistory),
+	TEST_ITEM(Tekken6QuickMatch),
+	TEST_ITEM(Tekken6Lobby),
+	TEST_ITEM(Tekken6LobbyLost),
+	TEST_ITEM(DirectUdp),
+	TEST_ITEM(RollbackLogs),
+	TEST_ITEM(ServerListHelpers),
+	TEST_ITEM(Tekken6Series),
+	TEST_ITEM(Tekken6Watch),
 	TEST_ITEM(Tekken6RollbackInput),
 	TEST_ITEM(Tekken6RollbackGame),
 	TEST_ITEM(Tekken6TerminalPollTrace),

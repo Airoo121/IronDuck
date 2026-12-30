@@ -81,6 +81,10 @@ static const ImageMeta g_uiImageIDs[] = {
 	{"I_ROUND_RECT", false},  // Generated, see GenerateRoundRectCorner.
 	{"I_LOGO", false},
 	{"I_ICON", false},
+	{"I_DUCK_ARROW", false},
+	{"I_DUCK_WINK", false},
+	{"I_DUCK_HAND", false},
+	{"I_DUCK_STAR", false},
 	{"I_ICON_GOLD", false},
 	{"I_FOLDER", false},
 	{"I_UP_DIRECTORY", false},
@@ -383,6 +387,39 @@ static void GenerateRoundRectCorner(Image &img, float dpiScale) {
 	}
 }
 
+// Makes a big picture as sharp as this screen can show it. Each new pixel is the average of what it covers.
+static void ShrinkToUnits(Image &img, int units, float dpiScale) {
+	const int size = std::max(1, (int)(units * dpiScale + 0.5f));
+	const int w = img.width(), h = img.height();
+	if (w <= size || h <= size) {
+		img.scale = (float)w / units;
+		return;
+	}
+	Image small;
+	small.resize(size, size);
+	small.scale = dpiScale;
+	for (int y = 0; y < size; y++) {
+		const float y0 = (float)y * h / size, y1 = (float)(y + 1) * h / size;
+		for (int x = 0; x < size; x++) {
+			const float x0 = (float)x * w / size, x1 = (float)(x + 1) * w / size;
+			float sum[4]{}, area = 0.0f;
+			for (int sy = (int)y0; sy < std::min(h, (int)ceilf(y1)); sy++) {
+				const float wy = std::min(y1, sy + 1.0f) - std::max(y0, (float)sy);
+				for (int sx = (int)x0; sx < std::min(w, (int)ceilf(x1)); sx++) {
+					const float weight = wy * (std::min(x1, sx + 1.0f) - std::max(x0, (float)sx));
+					const u32 color = img.get1(sx, sy);
+					for (int i = 0; i < 4; i++) sum[i] += weight * ((color >> (8 * i)) & 0xFF);
+					area += weight;
+				}
+			}
+			u32 color = 0;
+			for (int i = 0; i < 4; i++) color |= (u32)std::clamp((int)(sum[i] / area + 0.5f), 0, 255) << (8 * i);
+			small.set1(x, y, color);
+		}
+	}
+	img = std::move(small);
+}
+
 static bool GenerateUIAtlasImage(Atlas *atlas, float dpiScale, Image *dest, int maxTextureSize, const ImageMeta *imageIDs, size_t imageCount) {
 	Bucket bucket;
 
@@ -465,6 +502,10 @@ static bool GenerateUIAtlasImage(Atlas *atlas, float dpiScale, Image *dest, int 
 			} else {
 				pngsLoaded++;
 				img.ConvertToPremultipliedAlpha();
+				static constexpr struct { std::string_view id; int units; } SHRINK[] = { {"I_ICON", 72}, {"I_DUCK_WINK", 72}, {"I_DUCK_HAND", 72}, {"I_DUCK_ARROW", 32}, {"I_DUCK_STAR", 13} };
+				for (const auto &shrink : SHRINK) {
+					if (equals(imageIDs[i].id, shrink.id)) ShrinkToUnits(img, shrink.units, dpiScale);
+				}
 			}
 		}
 	}

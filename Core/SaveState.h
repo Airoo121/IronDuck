@@ -208,6 +208,7 @@ namespace SaveState {
 	bool CapturePdpRollbackTimeline(const PdpRollbackTimelinePtr &timeline, uint64_t captureID, std::string *error);
 	bool RestorePdpRollbackTimeline(const PdpRollbackTimelinePtr &timeline, uint64_t captureID, std::string *error, bool boundedFutureControllerSample = false);
 	bool ArmPdpRollbackControllerTailAtInputCut(const PdpRollbackTimelinePtr &timeline, uint32_t sequence, uint32_t localSlot, std::string *error);
+	bool FinishPdpRollbackControllerTailEarly(const PdpRollbackTimelinePtr &timeline, uint32_t sequence, uint32_t localSlot);
 	// Discard a speculative branch after all recorded effects, restoring a retained
 	// capture without resuming live I/O or replacing the confirmed recovery head.
 	bool RestartPdpRollbackTimelineReplay(const PdpRollbackTimelinePtr &timeline, uint64_t captureID, std::string *error);

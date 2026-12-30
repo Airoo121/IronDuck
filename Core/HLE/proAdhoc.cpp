@@ -289,16 +289,18 @@ static std::atomic<u64> controlWorkerWaitStartUs{0}, controlWorkerWaitRequests{0
 static std::mutex controlHeartbeatMutex;
 static const AdhocControlLease *controlHeartbeatOwner = nullptr;
 static int controlHeartbeatSocket = (int)INVALID_SOCKET;
-static bool controlHeartbeatFailed = false;
 static double controlHeartbeatNext = 0.0;
 static std::atomic<u64> controlReplayPings{0}, controlReplayPingFailures{0};
+static std::atomic<int> controlLastPingError{0};
+// The players of a fight reach each other over the relay. The ad hoc server only has to know that we
+// are still there, so a ping that fails is tried again and never ends a fight.
+static constexpr double PING_RETRY_SECONDS = 1.0;
+static void NotePingFailure(int error) { controlLastPingError = error; ++controlReplayPingFailures; }
 
 static void PollRetainedControlHeartbeat() {
 	std::lock_guard<std::mutex> guard(controlHeartbeatMutex);
-	if (!controlHeartbeatOwner || controlHeartbeatFailed) return;
-	if (AdhocServerLinkId() != controlHeartbeatSocket) {
-		controlHeartbeatFailed = true; ++controlReplayPingFailures; return;
-	}
+	// A changed link is found by the restore itself (PdpTransportMatches).
+	if (!controlHeartbeatOwner || AdhocServerLinkId() != controlHeartbeatSocket) return;
 	const double now = time_now_d();
 	if (now < controlHeartbeatNext) return;
 	const u8 opcode = OPCODE_PING;
@@ -306,8 +308,9 @@ static void PollRetainedControlHeartbeat() {
 	if (AdhocServerUdpLinked()) {
 		sent = AdhocServerUdpSend(&opcode, 1, &error);
 	} else {
-		const int ready = IsSocketReady(controlHeartbeatSocket, false, true);
-		if (ready < 0) { controlHeartbeatFailed = true; ++controlReplayPingFailures; return; }
+		int selectError = 0;
+		const int ready = IsSocketReady(controlHeartbeatSocket, false, true, &selectError);
+		if (ready < 0) { NotePingFailure(selectError); controlHeartbeatNext = now + PING_RETRY_SECONDS; return; }
 		if (!ready) return;
 		sent = (int)send(controlHeartbeatSocket, reinterpret_cast<const char *>(&opcode), 1, MSG_NOSIGNAL);
 		error = socket_errno;
@@ -316,7 +319,8 @@ static void PollRetainedControlHeartbeat() {
 		++controlReplayPings;
 		controlHeartbeatNext = now + PSP_ADHOCCTL_PING_TIMEOUT / 1000000.0;
 	} else if (sent != SOCKET_ERROR || (error != EAGAIN && error != EWOULDBLOCK)) {
-		controlHeartbeatFailed = true; ++controlReplayPingFailures;
+		NotePingFailure(error);
+		controlHeartbeatNext = now + PING_RETRY_SECONDS;
 	}
 }
 
@@ -326,12 +330,8 @@ bool AdhocControlLease::RetainServerHeartbeat() {
 	const int socket = AdhocServerLinkId();
 	if (controlHeartbeatOwner || socket == (int)INVALID_SOCKET) return false;
 	controlHeartbeatOwner = this; controlHeartbeatSocket = socket;
-	controlHeartbeatFailed = false; controlHeartbeatNext = 0.0; heartbeat_ = true;
+	controlHeartbeatNext = 0.0; heartbeat_ = true;
 	return true;
-}
-bool AdhocControlLease::RetainedServerHeartbeatHealthy() {
-	std::lock_guard<std::mutex> guard(controlHeartbeatMutex);
-	return !controlHeartbeatOwner || !controlHeartbeatFailed;
 }
 AdhocControlLease::AdhocControlLease(int waitMs) : lock_(adhocControlGate, std::defer_lock) {
 	auto tryLease = [&] {
@@ -361,7 +361,7 @@ bool AdhocControlLease::HeldOnCurrentThread() { return adhocControlLeaseDepth !=
 AdhocControlWorkerWaitStats GetAdhocControlWorkerWaitStats() {
 	const u64 start = controlWorkerWaitStartUs.load(), now = (u64)(time_now_d() * 1000000.0);
 	return {controlWorkerWaitRequests.load(), controlWorkerMaximumWaitUs.load(), start && now >= start ? now - start : 0,
-		controlReplayPings.load(), controlReplayPingFailures.load()};
+		controlReplayPings.load(), controlReplayPingFailures.load(), controlLastPingError.load()};
 }
 std::unique_lock<std::recursive_mutex> LockAdhocControlWorker(const std::atomic<bool> &running) {
 	std::unique_lock<std::recursive_mutex> lock(adhocControlGate, std::defer_lock);
@@ -475,7 +475,17 @@ std::string mac2str(const SceNetEtherAddr *mac) {
 	char str[18] = ":::::";
 
 	if (mac != NULL) {
-		snprintf(str, sizeof(str), "%02x:%02x:%02x:%02x:%02x:%02x", mac->data[0], mac->data[1], mac->data[2], mac->data[3], mac->data[4], mac->data[5]);
+		// Logs and reports are the only users, and no real address belongs there. The same
+		// player always gets the same short code, still written like an address.
+		static const uint8_t broadcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+		uint32_t code = 0;
+		if (!memcmp(mac->data, broadcast, sizeof(broadcast))) return "ff:ff:ff:ff:ff:ff";
+		if (!isZeroMAC(mac)) {
+			code = 2166136261u;
+			for (int i = 0; i < 6; ++i) code = (code ^ mac->data[i]) * 16777619u;
+			code = (code ^ (code >> 16)) & 0xFFFF;
+		}
+		snprintf(str, sizeof(str), "00:00:00:00:%02x:%02x", code >> 8, code & 0xFF);
 	}
 
 	return std::string(str);
@@ -2093,7 +2103,11 @@ int friendFinder() {
 					// KHBBS seems to be getting error 10053 often
 					if (iResult == SOCKET_ERROR) {
 						ERROR_LOG(Log::sceNet, "FriendFinder: Socket Error (%i) when sending OPCODE_PING", error);
-						if (error != EAGAIN && error != EWOULDBLOCK) {
+						if (error != EAGAIN && error != EWOULDBLOCK && Tekken6Rollback::InRollbackFight()) {
+							// The two players still have each other. What follows (everybody counts as gone) waits until after the fight.
+							NotePingFailure(error);
+							lastping = now - PSP_ADHOCCTL_PING_TIMEOUT + (uint64_t)(PING_RETRY_SECONDS * 1000000.0);
+						} else if (error != EAGAIN && error != EWOULDBLOCK) {
 							g_adhocServerConnected = false;
 							shutdown((int)metasocket, SD_BOTH);
 							closesocket((int)metasocket);
@@ -2182,7 +2196,7 @@ int friendFinder() {
 								}
 							}
 							else
-								WARN_LOG(Log::sceNet, "GameMode SelfMember [%s] Already Existed!", mac2str(&localMac).c_str());
+								WARN_LOG(Log::sceNet, "GameMode SelfMember Already Existed!");
 						}
 						else {
 							//adhocctlState = ADHOCCTL_STATE_CONNECTED;
@@ -2642,15 +2656,14 @@ bool isBroadcastIP(uint32_t ip, const uint32_t subnetmask) {
 void getLocalMac(SceNetEtherAddr * addr){
 	// Read MAC Address from config
 	uint8_t mac[ETHER_ADDR_LEN] = {0};
-	if (PPSSPP_ID > 1) {
-		memset(&mac, PPSSPP_ID, sizeof(mac));
-		// Making sure the 1st 2-bits on the 1st byte of OUI are zero to prevent issue with some games (ie. Gran Turismo)
+	if (ParseMacAddress(g_Config.sMACAddress, mac)) {
+		// More windows on one PC share the settings. PPSSPP gives them 02:02:02..., 03:03:03... on every PC,
+		// and a server that sees such a second window of somebody else throws the first one out.
+		if (PPSSPP_ID > 1) mac[5] += PPSSPP_ID - 1;
+	} else {
+		ERROR_LOG(Log::sceNet, "The MAC address in the settings cannot be read");
+		memset(&mac, PPSSPP_ID > 1 ? PPSSPP_ID : 0, sizeof(mac));
 		mac[0] &= 0xfc;
-	}
-	else
-	if (!ParseMacAddress(g_Config.sMACAddress, mac)) {
-		ERROR_LOG(Log::sceNet, "Error parsing mac address %s", g_Config.sMACAddress.c_str());
-		memset(&mac, 0, sizeof(mac));
 	}
 	memcpy(addr, mac, ETHER_ADDR_LEN);
 }

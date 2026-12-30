@@ -122,6 +122,7 @@ struct TekkenLobbyChatStatus {
 bool __NetAdhocTekkenRoomChatGame();
 // Extra relay send delay the network test simulator adds right now (ms; 0 = off).
 int __NetAdhocNetSimDelayMs();
+uint16_t __NetAdhocRelayPort();
 // Sends from the rollback-owned socket to other lobby players (not the opponent).
 u64 __NetAdhocOwnedSenderOtherPlayerSends();
 TekkenLobbyChatStatus __NetAdhocTekkenLobbyStatus();
@@ -311,6 +312,13 @@ enum class AdhocDataMode {
 	AemuPostoffice,
 };
 
+enum class AdhocServerStatus {
+	Unknown,  // also when the list says nothing about it
+	Up,
+	Partial,  // only one of its two ports answered
+	Down,
+};
+
 struct AdhocServerListEntry {
 	std::string name;
 	std::string host;
@@ -324,6 +332,10 @@ struct AdhocServerListEntry {
 	std::string statusWebUrl;
 	bool hidden = false;
 	AdhocDataMode mode = AdhocDataMode::P2P;
+	// What the report server found when it looked at the server the last time.
+	AdhocServerStatus status = AdhocServerStatus::Unknown;
+	int players = -1;                             // -1: not known
+	float uptime24h = -1.0f, uptime7d = -1.0f;    // percent, -1: not known
 };
 
 enum class AdhocLoadListMode {

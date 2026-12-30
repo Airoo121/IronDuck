@@ -212,7 +212,7 @@ enum class FastForwardMode {
 
 enum class BackgroundAnimation {
 	OFF = 0,
-	FLOATING_SYMBOLS = 1,
+	REWIND_ARROWS = 1,  // PPSSPP: FLOATING_SYMBOLS
 	RECENT_GAMES = 2,
 	WAVE = 3,
 	MOVING_BACKGROUND = 4,
