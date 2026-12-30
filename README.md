@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="images/ironduck-wink.gif" alt="IronDuck logo: the duck rewinds, winks and gives a thumbs up" width="200">
+  <img src="images/ironduck-wink-transparent.gif" alt="IronDuck logo: the duck rewinds, winks and gives a thumbs up" width="220">
 </p>
 
 # IronDuck
