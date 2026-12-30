@@ -85,7 +85,7 @@ Each game needs its own work and testing, so there are no dates yet. Which game 
 
 ## Install
 
-- **Windows:** download the Windows .zip, extract it to a folder you can write to (not Program Files) and run the .exe.
+- **Windows:** download the file that ends with `PC.zip`, extract it to a folder you can write to (not Program Files) and run the .exe.
 - **Android:** download and install the Android .apk. It updates older versions and keeps your settings and saves.
 
 Already have the app? Press **Check for Updates** inside it.
